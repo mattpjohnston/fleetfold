@@ -26,6 +26,7 @@ export interface FleetWebGPUStageProps {
   onCanvasReady?: (
     glCanvas: HTMLCanvasElement | null,
     hudCanvas: HTMLCanvasElement | null,
+    renderFrameNow?: (() => void) | null,
   ) => void;
 }
 
@@ -37,7 +38,7 @@ const s = stylex.create({
   wrapper: {
     position: "relative",
     width: "100%",
-    height: "520px",
+    height: "clamp(420px, calc(100vh - 230px), 520px)",
     overflow: "hidden",
     backgroundColor: "#061018",
     borderRadius: "12px",
@@ -112,8 +113,8 @@ export function FleetWebGPUStage(props: FleetWebGPUStageProps) {
   >("initializing");
   const [stageReady, setStageReady] = createSignal(false);
 
-  let yaw = -0.32;
-  let pitch = 0.72;
+  let yaw = -0.28;
+  let pitch = 0.76;
   let zoom = 1.0;
   let redraw: (() => void) | null = null;
 
@@ -168,10 +169,25 @@ export function FleetWebGPUStage(props: FleetWebGPUStageProps) {
         ctx.fillStyle = cur.isLight ? "#dbeafe" : "#061018";
         ctx.fillRect(0, 0, w, h);
 
-        const scale = Math.min(w, h) * 0.032 * zoom;
+        const centerEnu =
+          cur.mode === "protest" && cur.verdict
+            ? (() => {
+                const mk =
+                  cur.course.marks.find((m) => m.id === cur.verdict?.markId) ??
+                  cur.course.marks[0]!;
+                return projectWgs84ToEnu(
+                  mk.lat,
+                  mk.lon,
+                  cur.course.origin.lat,
+                  cur.course.origin.lon,
+                );
+              })()
+            : { x: 150, z: 680 };
+        const scale =
+          (Math.min(w, h) / (cur.mode === "protest" ? 120 : 1400)) * zoom;
         const proj = (xM: number, zM: number) => ({
-          x: w * 0.5 + (xM - 120) * scale,
-          y: h * 0.5 + (zM - 560) * scale,
+          x: w * 0.5 + (xM - centerEnu.x) * scale,
+          y: h * 0.5 + (zM - centerEnu.z) * scale,
         });
 
         // Shoreline polygons
@@ -217,7 +233,7 @@ export function FleetWebGPUStage(props: FleetWebGPUStageProps) {
           const sample = cur.analysis.boatSamplesById[id]?.[cur.sampleIndex];
           if (!sample) continue;
           const q = proj(sample.x, sample.z);
-          if (cur.showGpsRings || cur.mode === "protest") {
+          if (cur.showGpsRings) {
             ctx.beginPath();
             ctx.arc(
               q.x,
@@ -243,6 +259,8 @@ export function FleetWebGPUStage(props: FleetWebGPUStageProps) {
       activeRedraw = draw2D;
       redraw = draw2D;
       draw2D();
+      resizeObserver = new ResizeObserver(() => activeRedraw?.());
+      resizeObserver.observe(hudCanvas);
     };
 
     const init = async () => {
@@ -355,7 +373,7 @@ export function FleetWebGPUStage(props: FleetWebGPUStageProps) {
           emissive: "#b45309",
           emissiveIntensity: 0.4,
         });
-        const zoneGeo = new RingGeometry(0.62, 0.66, 36).rotateX(-Math.PI / 2);
+        const zoneGeo = new RingGeometry(0.94, 1.0, 48).rotateX(-Math.PI / 2);
         const zoneMat = new MeshBasicMaterial({
           color: "#f5a623",
           side: DoubleSide,
@@ -363,6 +381,7 @@ export function FleetWebGPUStage(props: FleetWebGPUStageProps) {
           opacity: 0.55,
         });
         const markPoints: { label: string; x: number; z: number }[] = [];
+        const zoneMeshes: ThreeMesh[] = [];
         for (const m of cur0.course.marks) {
           const e = projectWgs84ToEnu(
             m.lat,
@@ -376,7 +395,10 @@ export function FleetWebGPUStage(props: FleetWebGPUStageProps) {
           scene.add(buoy);
           const zRing = new Mesh(zoneGeo, zoneMat);
           zRing.position.set(p.x, 0.03, p.z);
+          const initZoneR = 15.0 * WORLD_SCALE;
+          zRing.scale.set(initZoneR, 1, initZoneR);
           scene.add(zRing);
+          zoneMeshes.push(zRing);
           markPoints.push({ label: m.label, x: p.x, z: p.z });
         }
 
@@ -399,6 +421,7 @@ export function FleetWebGPUStage(props: FleetWebGPUStageProps) {
 
         interface BoatRig {
           group: ThreeGroup;
+          hullMesh: ThreeMesh;
           bodyMat: ThreeMeshStandardMaterial;
           ringMesh: ThreeMesh;
           trailLine: ThreeLine;
@@ -413,15 +436,19 @@ export function FleetWebGPUStage(props: FleetWebGPUStageProps) {
             emissive: "#0284c7",
             emissiveIntensity: 0.45,
           });
-          group.add(new Mesh(hullGeo, bodyMat));
+          const hullMesh = new Mesh(hullGeo, bodyMat);
+          group.add(hullMesh);
           const ringMat = new MeshBasicMaterial({
             color: "#38bdf8",
             side: DoubleSide,
             transparent: true,
-            opacity: 0.55,
+            opacity: 0.85,
+            depthTest: false,
           });
           const ringMesh = new Mesh(errRingGeo, ringMat);
+          // Keep GPS error ring at hull/water height; depthTest=false and renderOrder=5 prevent occlusion.
           ringMesh.position.y = 0.025;
+          ringMesh.renderOrder = 5;
           ringMesh.visible = false;
           group.add(ringMesh);
           group.visible = false;
@@ -440,6 +467,7 @@ export function FleetWebGPUStage(props: FleetWebGPUStageProps) {
           scene.add(trailLine);
           boatPool.push({
             group,
+            hullMesh,
             bodyMat,
             ringMesh,
             trailLine,
@@ -454,7 +482,9 @@ export function FleetWebGPUStage(props: FleetWebGPUStageProps) {
         );
         setStageReady(true);
 
+        let initialized = false;
         const resize = () => {
+          if (disposed) return;
           const rect = glCanvas.getBoundingClientRect();
           if (!rect.width || !rect.height) return;
           const dpr = Math.min(window.devicePixelRatio || 1, 2);
@@ -464,6 +494,8 @@ export function FleetWebGPUStage(props: FleetWebGPUStageProps) {
           camera.updateProjectionMatrix();
           hudCanvas.width = Math.round(rect.width * dpr);
           hudCanvas.height = Math.round(rect.height * dpr);
+          // Setting canvas size clears both WebGL and 2D buffers; repaint immediately even if rAF is queued.
+          if (initialized) renderNow();
         };
         resize();
         resizeObserver = new ResizeObserver(resize);
@@ -472,15 +504,19 @@ export function FleetWebGPUStage(props: FleetWebGPUStageProps) {
         const scratch = new Vector3();
 
         const renderNow = () => {
-          rafId = 0;
+          // Cancel any queued frame before repainting so resize never spawns duplicate Bar-TV loops.
+          if (rafId !== 0) {
+            cancelAnimationFrame(rafId);
+            rafId = 0;
+          }
           if (disposed) return;
           const cur = readLatest();
           scene.background = new Color(cur.isLight ? "#dbeafe" : "#061018");
           scene.fog = new FogExp2(cur.isLight ? "#dbeafe" : "#061018", 0.011);
 
-          let lookX = 0;
-          let lookZ = 0;
-          let dist = (cur.mode === "bartv" ? 30 : 34) / zoom;
+          let lookX = 1.6;
+          let lookZ = 3.2;
+          let dist = (cur.mode === "bartv" ? 36 : 40) / zoom;
           if (cur.mode === "protest" && cur.verdict) {
             const m =
               cur.course.marks.find((mk) => mk.id === cur.verdict?.markId) ??
@@ -516,6 +552,10 @@ export function FleetWebGPUStage(props: FleetWebGPUStageProps) {
             accent: string;
           }[] = [];
 
+          // Scale 3-boat-length mark-room zone rings to exact WORLD_SCALE meters.
+          const zoneScale = (cur.verdict?.zoneRadiusM ?? 15.0) * WORLD_SCALE;
+          for (const zm of zoneMeshes) zm.scale.set(zoneScale, 1, zoneScale);
+
           for (let i = 0; i < MAX_BOATS; i += 1) {
             const rig = boatPool[i]!;
             const id = boatIds[i];
@@ -525,28 +565,36 @@ export function FleetWebGPUStage(props: FleetWebGPUStageProps) {
               continue;
             }
             const arr = cur.analysis.boatSamplesById[id]!;
-            const sample =
-              arr[Math.max(0, Math.min(arr.length - 1, cur.sampleIndex))]!;
+            const curIdx = Math.max(
+              0,
+              Math.min(arr.length - 1, cur.sampleIndex),
+            );
+            const sample = arr[curIdx]!;
             const pos = toStage(sample.x, sample.z);
             const col = tackColor(sample.tack, sample.isDropout);
             rig.bodyMat.color.set(col);
             rig.bodyMat.emissive.set(col);
             rig.group.position.set(pos.x, 0.05, pos.z);
-            rig.group.rotation.y = (sample.headingDeg * Math.PI) / 180;
+            // After rotateX(+pi/2), bow points +Z (South); PI - heading aligns 0° with North (-Z).
+            rig.group.rotation.y =
+              Math.PI - (sample.headingDeg * Math.PI) / 180;
+            // Scale hulls to physical hullLengthM in Protest Room so 3.5-5m GPS rings stay clear.
+            const hullLenM = cur.analysis.boatMetaById[id]?.hullLengthM ?? 5.0;
+            rig.hullMesh.scale.setScalar(
+              cur.mode === "protest" ? (hullLenM * WORLD_SCALE) / 0.52 : 1.0,
+            );
             rig.group.visible = true;
 
-            const showRing = cur.showGpsRings || cur.mode === "protest";
+            const showRing = cur.showGpsRings;
             rig.ringMesh.visible = showRing;
             if (showRing) {
-              const rScale = Math.max(
-                0.18,
-                sample.gpsErrorM * WORLD_SCALE * 3.5,
-              );
+              // Exact meter-to-stage scale (no 3.5x visual inflation).
+              const rScale = Math.max(0.02, sample.gpsErrorM * WORLD_SCALE);
               rig.ringMesh.scale.set(rScale, 1, rScale);
             }
 
             for (let t = 0; t < TRAIL_STEPS; t += 1) {
-              const ti = Math.max(0, cur.sampleIndex - t * 4);
+              const ti = Math.max(0, curIdx - t * 4);
               const ts = arr[ti]!;
               const tp = toStage(ts.x, ts.z);
               rig.trailPos[t * 3] = tp.x;
@@ -637,10 +685,12 @@ export function FleetWebGPUStage(props: FleetWebGPUStageProps) {
           }
         };
 
+        initialized = true;
         activeRedraw = () => {
           if (rafId === 0) renderNow();
         };
         redraw = activeRedraw;
+        props.onCanvasReady?.(glCanvas, hudCanvas, renderNow);
         renderNow();
 
         activeDestroy = () => {
@@ -692,7 +742,7 @@ export function FleetWebGPUStage(props: FleetWebGPUStageProps) {
       glCanvas.removeEventListener("pointermove", onMove);
       glCanvas.removeEventListener("pointerup", onUp);
       activeDestroy?.();
-      props.onCanvasReady?.(null, null);
+      props.onCanvasReady?.(null, null, null);
     };
   });
 

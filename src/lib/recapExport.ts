@@ -16,7 +16,10 @@ export async function exportVerticalRecap(opts: {
   hudCanvas: HTMLCanvasElement | null;
   analysis: FleetRaceAnalysis;
   courseName: string;
+  activeScheme: "py" | "tcc";
+  isSynthetic: boolean;
   onSeekSample: (sampleIndex: number) => void;
+  onRenderFrame?: (() => void) | null;
   durationMs?: number;
 }): Promise<RecapExportResult> {
   if (typeof MediaRecorder === "undefined") {
@@ -49,8 +52,41 @@ export async function exportVerticalRecap(opts: {
 
   const totalMs = opts.durationMs ?? 45_000;
   const maxIdx = Math.max(0, opts.analysis.sampleTimesMs.length - 1);
-  const top3 = opts.analysis.finishStandings.slice(0, 3);
+  const schemeSeqs = opts.analysis.standingsBySchemeBySeq[opts.activeScheme];
+  const mark1Top3 = (schemeSeqs[0] ?? []).slice(0, 3);
+  const finishTop3 = (
+    opts.analysis.finishStandingsByScheme[opts.activeScheme] ?? []
+  ).slice(0, 3);
+  const firstMarkMedianMs = opts.analysis.roundingsBySeq[0]?.length
+    ? opts.analysis.roundingsBySeq[0]
+        .map((r) => r.roundingMs)
+        .sort((a, b) => a - b)[
+        Math.floor(opts.analysis.roundingsBySeq[0].length / 2)
+      ]!
+    : opts.analysis.startMs +
+      Math.round((opts.analysis.endMs - opts.analysis.startMs) * 0.45);
+  const mark1Frac =
+    opts.analysis.endMs > opts.analysis.startMs
+      ? Math.max(
+          0.25,
+          Math.min(
+            0.75,
+            (firstMarkMedianMs - opts.analysis.startMs) /
+              (opts.analysis.endMs - opts.analysis.startMs),
+          ),
+        )
+      : 0.45;
   opts.onSeekSample(0);
+
+  const drawCenteredSquareCrop = (canvas: HTMLCanvasElement) => {
+    const sw = canvas.width;
+    const sh = canvas.height;
+    if (sw <= 0 || sh <= 0) return;
+    const side = Math.min(sw, sh);
+    const sx = (sw - side) / 2;
+    const sy = (sh - side) / 2;
+    ctx.drawImage(canvas, sx, sy, side, side, 20, 148, 680, 680);
+  };
 
   return await new Promise<RecapExportResult>((resolve, reject) => {
     let started = 0;
@@ -74,6 +110,8 @@ export async function exportVerticalRecap(opts: {
     const drawTick = () => {
       const elapsed = performance.now() - started;
       const frac = Math.min(1, elapsed / totalMs);
+      // Render immediately before reading canvas so WebGL2 frames without preserveDrawingBuffer stay live.
+      opts.onRenderFrame?.();
 
       ctx.fillStyle = "#061018";
       ctx.fillRect(0, 0, out.width, out.height);
@@ -84,36 +122,32 @@ export async function exportVerticalRecap(opts: {
       ctx.fillStyle = "#9db3c6";
       ctx.fillText(opts.courseName.slice(0, 42), 36, 108);
 
-      // Center stage crop into vertical frame; guard zero-sized canvases in Canvas2D fallback
-      if (opts.sourceCanvas.width > 0 && opts.sourceCanvas.height > 0) {
-        ctx.drawImage(opts.sourceCanvas, 20, 148, 680, 680);
-      }
-      if (
-        opts.hudCanvas &&
-        opts.hudCanvas.width > 0 &&
-        opts.hudCanvas.height > 0
-      ) {
-        ctx.drawImage(opts.hudCanvas, 20, 148, 680, 680);
+      drawCenteredSquareCrop(opts.sourceCanvas);
+      if (opts.hudCanvas) {
+        drawCenteredSquareCrop(opts.hudCanvas);
       }
 
-      // Dynamic chapter label & corrected standings footer
+      const showMark1 = frac < mark1Frac + 0.15;
+      const activeRows =
+        showMark1 && mark1Top3.length > 0 ? mark1Top3 : finishTop3;
+      const schemeLbl = opts.activeScheme === "py" ? "PY" : "BLYC TCC";
       const chapter =
-        frac < 0.2
+        frac < 0.12
           ? "START"
-          : frac < 0.45
+          : frac < mark1Frac
             ? "BEAT 1"
-            : frac < 0.65
-              ? "MARK 1 PY / BLYC STANDINGS"
+            : frac < mark1Frac + 0.15
+              ? `MARK 1 ${schemeLbl} STANDINGS`
               : frac < 0.85
                 ? "BEAT 2 · WIND SHIFT"
-                : "FINISH PODIUM";
+                : `FINISH PODIUM (${schemeLbl})`;
       ctx.fillStyle = "#38bdf8";
       ctx.font = "700 24px 'Paper Mono', monospace";
       ctx.fillText(chapter, 36, 886);
 
       ctx.fillStyle = "#eef5fa";
       ctx.font = "600 22px 'Paper Mono', monospace";
-      top3.forEach((row, i) => {
+      activeRows.forEach((row, i) => {
         ctx.fillText(
           `P${row.position} ${row.boatId} (${row.scheme.toUpperCase()} ${row.rating}) ${row.correctedS.toFixed(0)}s`,
           36,
@@ -122,9 +156,11 @@ export async function exportVerticalRecap(opts: {
       });
 
       ctx.fillStyle = "#9db3c6";
-      ctx.font = "500 15px 'Paper Mono', monospace";
+      ctx.font = "500 13px 'Paper Mono', monospace";
       ctx.fillText(
-        "SYNTHETIC / POST-RACE ONLY · RRS RULE 41 · NOT FOR NAVIGATION",
+        opts.isSynthetic
+          ? "SYNTHETIC · OSM coastline · ODbL · RRS RULE 41 · NOT FOR NAVIGATION"
+          : "USER TRACKS · OSM coastline · ODbL · RRS RULE 41 · NOT FOR NAVIGATION",
         36,
         1228,
       );
@@ -133,12 +169,10 @@ export async function exportVerticalRecap(opts: {
         recorder.stop();
         return;
       }
-      // Schedule next sample so the stage renders it before the next rAF draw.
       opts.onSeekSample(Math.floor(frac * maxIdx));
       requestAnimationFrame(drawTick);
     };
 
-    // Wait one rAF so sample 0 renders on the stage before starting capture.
     requestAnimationFrame(() => {
       started = performance.now();
       recorder.start(250);
