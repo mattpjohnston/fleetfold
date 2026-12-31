@@ -408,7 +408,9 @@ export function App() {
         sourceCanvas: glCanvas,
         hudCanvas,
         analysis: analysis(),
-        courseName: CARRICKFERGUS_COURSE.name,
+        courseName: isSynthetic()
+          ? CARRICKFERGUS_COURSE.name
+          : "Uploaded Fleet · Belfast Lough Marks",
         activeScheme: activeScheme(),
         isSynthetic: isSynthetic(),
         onSeekSample: setSampleIndex,

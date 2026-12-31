@@ -284,6 +284,37 @@ describe("Sailing engine: ENU, handicaps, wind shifts, protest room, 60-boat fle
       }).verdict,
     ).toBe("indeterminate_within_gps_error");
 
+    // Fractional clock skew interpolating valid t=0 (180°) with invalid t=1000 must stay indeterminate
+    const skewAnalysis = {
+      ...fakeAnalysis,
+      boatSamplesById: {
+        A: fakeAnalysis.boatSamplesById.A!,
+        B: [
+          {
+            ...fakeAnalysis.boatSamplesById.B![0]!,
+            headingDeg: 180,
+            headingValid: true,
+          },
+          {
+            ...fakeAnalysis.boatSamplesById.B![1]!,
+            headingDeg: 0,
+            headingValid: false,
+          },
+          fakeAnalysis.boatSamplesById.B![2]!,
+        ],
+      },
+    };
+    expect(
+      evaluateMarkRoomIncident(skewAnalysis, fix24.course, {
+        insideBoatId: "A",
+        outsideBoatId: "B",
+        markId: "W",
+        timestampMs: 0,
+        clockSkewMs: 500,
+        hullLengthM: 10.1,
+      }).verdict,
+    ).toBe("indeterminate_within_gps_error");
+
     // True L1 circular median resists a single outlier heading inside a 60s window
     const times = Array.from({ length: 60 }, (_, i) => i * 1000);
     const makeTrack = (hdg: number, outlierAt0 = false) =>
@@ -383,5 +414,56 @@ describe("Sailing engine: ENU, handicaps, wind shifts, protest room, 60-boat fle
     expect(millAnalysis.raceStartSource).toBe("crossing_estimate");
     expect(millAnalysis.raceStartMs).toBeGreaterThan(baseMs + 115_000);
     expect(millAnalysis.raceStartMs).toBeLessThan(baseMs + 130_000);
+
+    // Unfinished track sailing past finish mark L (near start line) must NOT truncate finish at 266s
+    const unfinishedTrack = [
+      {
+        boatId: "UNF1",
+        timestampMs: baseMs + 150_000,
+        lat: midLat,
+        lon: midLon,
+        sogMps: 1.5,
+        cogDeg: 180,
+        reportedAccuracyM: 3.5,
+        hdop: null,
+      },
+      {
+        boatId: "UNF1",
+        timestampMs: baseMs + 266_000,
+        lat: fix24.course.marks[2]!.lat,
+        lon: fix24.course.marks[2]!.lon,
+        sogMps: 1.5,
+        cogDeg: 180,
+        reportedAccuracyM: 3.5,
+        hdop: null,
+      },
+      {
+        boatId: "UNF1",
+        timestampMs: baseMs + 898_000,
+        lat: fix24.course.marks[0]!.lat,
+        lon: fix24.course.marks[0]!.lon,
+        sogMps: 2.0,
+        cogDeg: 180,
+        reportedAccuracyM: 3.5,
+        hdop: null,
+      },
+      {
+        boatId: "UNF1",
+        timestampMs: baseMs + 1_397_000,
+        lat: fix24.course.marks[1]!.lat,
+        lon: fix24.course.marks[1]!.lon,
+        sogMps: 2.0,
+        cogDeg: 90,
+        reportedAccuracyM: 3.5,
+        hdop: null,
+      },
+    ];
+    const unfWin = inferUploadClipWindow(
+      [unfinishedTrack],
+      fix24.course,
+      waterBox,
+    );
+    expect(unfWin).not.toBeNull();
+    expect(unfWin!.finishMs).toBeGreaterThanOrEqual(baseMs + 1_397_000);
   });
 });

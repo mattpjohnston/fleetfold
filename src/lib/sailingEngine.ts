@@ -362,22 +362,11 @@ export function inferUploadClipWindow(
   finishMs: number;
   source: "explicit" | "crossing_estimate" | "first_fix_fallback";
 } | null {
-  // Plain loops only: spreading >125k fixes into Math.min(...) overflows the JS call stack.
+  // Pass 1: find in-box time bounds and oriented start-line crossings using plain loops (stack-safe).
   let minInBoxMs = Number.POSITIVE_INFINITY;
   let maxInBoxMs = Number.NEGATIVE_INFINITY;
   const crossings: number[] = [];
-  const finishCandidates: number[] = [];
-  const finishMarkId =
-    course.roundingSequence[course.roundingSequence.length - 1] ??
-    course.marks[0]!.id;
-  const finishMark =
-    course.marks.find((m) => m.id === finishMarkId) ?? course.marks[0]!;
-  const finEnu = projectWgs84ToEnu(
-    finishMark.lat,
-    finishMark.lon,
-    course.origin.lat,
-    course.origin.lon,
-  );
+  const inBoxTracks: { timestampMs: number; x: number; z: number }[][] = [];
 
   for (const raw of rawTracks) {
     const inBoxEnu: { timestampMs: number; x: number; z: number }[] = [];
@@ -402,14 +391,8 @@ export function inferUploadClipWindow(
     if (inBoxEnu.length >= 2) {
       const c = detectStartLineCrossingMs(inBoxEnu, course);
       if (c !== null) crossings.push(c);
-      for (let i = inBoxEnu.length - 1; i >= 0; i -= 1) {
-        const pt = inBoxEnu[i]!;
-        if (Math.hypot(pt.x - finEnu.x, pt.z - finEnu.z) <= 140) {
-          finishCandidates.push(pt.timestampMs);
-          break;
-        }
-      }
     }
+    if (inBoxEnu.length > 0) inBoxTracks.push(inBoxEnu);
   }
 
   if (!Number.isFinite(minInBoxMs)) return null;
@@ -426,6 +409,57 @@ export function inferUploadClipWindow(
   }
 
   const maxAllowedFinish = startMs + MAX_RACE_WINDOW_MS;
+  // Pass 2: accept a finish timestamp only after every mark in roundingSequence is rounded in order.
+  const markEnuMap = new Map<string, EnuPoint>();
+  for (const m of course.marks) {
+    markEnuMap.set(
+      m.id,
+      projectWgs84ToEnu(m.lat, m.lon, course.origin.lat, course.origin.lon),
+    );
+  }
+  const finishCandidates: number[] = [];
+  for (const pts of inBoxTracks) {
+    let searchFrom = -1;
+    for (let i = 0; i < pts.length; i += 1) {
+      if (pts[i]!.timestampMs >= startMs) {
+        searchFrom = i;
+        break;
+      }
+    }
+    if (searchFrom < 0) continue;
+    let lastRoundingMs: number | null = null;
+    let completedAll = course.roundingSequence.length > 0;
+    for (let seqIdx = 0; seqIdx < course.roundingSequence.length; seqIdx += 1) {
+      const markPos = markEnuMap.get(course.roundingSequence[seqIdx]!);
+      if (!markPos) {
+        completedAll = false;
+        break;
+      }
+      let bestIdx = -1;
+      let bestDist = Number.POSITIVE_INFINITY;
+      for (let i = searchFrom; i < pts.length; i += 1) {
+        const pt = pts[i]!;
+        if (pt.timestampMs > maxAllowedFinish) break;
+        const d = Math.hypot(pt.x - markPos.x, pt.z - markPos.z);
+        if (d < bestDist) {
+          bestDist = d;
+          bestIdx = i;
+        } else if (bestIdx >= 0 && bestDist < 85 && d > bestDist + 35) {
+          break;
+        }
+      }
+      if (bestIdx < 0 || bestDist > 140) {
+        completedAll = false;
+        break;
+      }
+      lastRoundingMs = pts[bestIdx]!.timestampMs;
+      searchFrom = Math.min(pts.length - 1, bestIdx + 10);
+    }
+    if (completedAll && lastRoundingMs !== null) {
+      finishCandidates.push(lastRoundingMs);
+    }
+  }
+
   let finishMs = Math.min(maxInBoxMs, maxAllowedFinish);
   let bestFinish = Number.NEGATIVE_INFINITY;
   for (const fc of finishCandidates) {
@@ -566,7 +600,7 @@ export function estimateWindShifts(
       const boatStbd: number[] = [];
       for (let k = idx; k < winEnd; k += 1) {
         const s = samples[k];
-        if (!s || s.isDropout || s.sogMps < 1.5) continue;
+        if (!s || s.isDropout || !s.headingValid || s.sogMps < 1.5) continue;
         const rel = angleDiffDeg(s.headingDeg, approxTwdDeg);
         if (Math.abs(rel) > 78) continue;
         if (rel >= 0) boatPort.push(s.headingDeg);
@@ -902,6 +936,7 @@ export function evaluateMarkRoomIncident(
       headingDeg: normDeg(
         a.headingDeg + angleDiffDeg(b.headingDeg, a.headingDeg) * f,
       ),
+      headingValid: a.headingValid && b.headingValid,
       gpsErrorM: Math.max(a.gpsErrorM, b.gpsErrorM),
     };
   };

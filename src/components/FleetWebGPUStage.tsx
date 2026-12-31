@@ -233,7 +233,7 @@ export function FleetWebGPUStage(props: FleetWebGPUStageProps) {
           const sample = cur.analysis.boatSamplesById[id]?.[cur.sampleIndex];
           if (!sample) continue;
           const q = proj(sample.x, sample.z);
-          if (cur.showGpsRings || cur.mode === "protest") {
+          if (cur.showGpsRings) {
             ctx.beginPath();
             ctx.arc(
               q.x,
@@ -446,8 +446,8 @@ export function FleetWebGPUStage(props: FleetWebGPUStageProps) {
             depthTest: false,
           });
           const ringMesh = new Mesh(errRingGeo, ringMat);
-          // Render GPS error ring above the hull body (y = 0.02..0.10) so it is never occluded.
-          ringMesh.position.y = 0.14;
+          // Keep GPS error ring at hull/water height; depthTest=false and renderOrder=5 prevent occlusion.
+          ringMesh.position.y = 0.025;
           ringMesh.renderOrder = 5;
           ringMesh.visible = false;
           group.add(ringMesh);
