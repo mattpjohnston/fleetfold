@@ -1,12 +1,5 @@
 import * as stylex from "@stylexjs/stylex";
-import {
-  createEffect,
-  createMemo,
-  createSignal,
-  For,
-  onCleanup,
-  Show,
-} from "solid-js";
+import { createEffect, createMemo, createSignal, For, Show } from "solid-js";
 import { FleetWebGPUStage } from "./components/FleetWebGPUStage";
 import {
   CARRICKFERGUS_COURSE,
@@ -143,8 +136,16 @@ const s = stylex.create({
   },
   tableWrap: {
     width: "100%",
-    maxHeight: "360px",
+    maxHeight: "clamp(380px, calc(100vh - 290px), 480px)",
     overflow: "auto",
+  },
+  tableWrapTv: {
+    maxHeight: "62vh",
+  },
+  fileInput: {
+    maxWidth: "165px",
+    fontSize: "11px",
+    color: tokens.textMuted,
   },
   table: {
     width: "100%",
@@ -154,6 +155,10 @@ const s = stylex.create({
     fontVariantNumeric: "tabular-nums",
   },
   th: {
+    position: "sticky",
+    top: 0,
+    zIndex: 1,
+    backgroundColor: tokens.bgSurface,
     textAlign: "left",
     padding: "6px 4px",
     borderBottomWidth: "1px",
@@ -335,7 +340,7 @@ export function App() {
         const maxIdx = Math.max(1, analysis().sampleTimesMs.length - 1);
         setSampleIndex((prev) => (prev + 15) % maxIdx);
       }, 250);
-      onCleanup(() => clearInterval(id));
+      return () => clearInterval(id);
     },
   );
 
@@ -464,6 +469,7 @@ export function App() {
                 type="file"
                 multiple
                 accept=".gpx,.fit"
+                {...stylex.attrs(s.fileInput)}
                 onChange={(ev) => void handleTrackFiles(ev)}
               />
             </label>
@@ -473,6 +479,7 @@ export function App() {
                 id="handicap-upload"
                 type="file"
                 accept=".csv,.blw,text/csv"
+                {...stylex.attrs(s.fileInput)}
                 onChange={(ev) => void handleHandicapFile(ev)}
               />
             </label>
@@ -653,7 +660,12 @@ export function App() {
                 )}
               </For>
             </div>
-            <div {...stylex.attrs(s.tableWrap)}>
+            <div
+              {...stylex.attrs(
+                s.tableWrap,
+                mode() === "bartv" && s.tableWrapTv,
+              )}
+            >
               <table
                 {...stylex.attrs(s.table, mode() === "bartv" && s.tvStandings)}
               >

@@ -37,7 +37,7 @@ const s = stylex.create({
   wrapper: {
     position: "relative",
     width: "100%",
-    height: "520px",
+    height: "clamp(420px, calc(100vh - 230px), 520px)",
     overflow: "hidden",
     backgroundColor: "#061018",
     borderRadius: "12px",
@@ -112,8 +112,8 @@ export function FleetWebGPUStage(props: FleetWebGPUStageProps) {
   >("initializing");
   const [stageReady, setStageReady] = createSignal(false);
 
-  let yaw = -0.32;
-  let pitch = 0.72;
+  let yaw = -0.28;
+  let pitch = 0.76;
   let zoom = 1.0;
   let redraw: (() => void) | null = null;
 
@@ -243,6 +243,8 @@ export function FleetWebGPUStage(props: FleetWebGPUStageProps) {
       activeRedraw = draw2D;
       redraw = draw2D;
       draw2D();
+      resizeObserver = new ResizeObserver(() => activeRedraw?.());
+      resizeObserver.observe(hudCanvas);
     };
 
     const init = async () => {
@@ -455,6 +457,7 @@ export function FleetWebGPUStage(props: FleetWebGPUStageProps) {
         setStageReady(true);
 
         const resize = () => {
+          if (disposed) return;
           const rect = glCanvas.getBoundingClientRect();
           if (!rect.width || !rect.height) return;
           const dpr = Math.min(window.devicePixelRatio || 1, 2);
@@ -464,6 +467,8 @@ export function FleetWebGPUStage(props: FleetWebGPUStageProps) {
           camera.updateProjectionMatrix();
           hudCanvas.width = Math.round(rect.width * dpr);
           hudCanvas.height = Math.round(rect.height * dpr);
+          // Setting canvas size clears both WebGL and 2D buffers; repaint immediately.
+          activeRedraw?.();
         };
         resize();
         resizeObserver = new ResizeObserver(resize);
@@ -478,9 +483,9 @@ export function FleetWebGPUStage(props: FleetWebGPUStageProps) {
           scene.background = new Color(cur.isLight ? "#dbeafe" : "#061018");
           scene.fog = new FogExp2(cur.isLight ? "#dbeafe" : "#061018", 0.011);
 
-          let lookX = 0;
-          let lookZ = 0;
-          let dist = (cur.mode === "bartv" ? 30 : 34) / zoom;
+          let lookX = 1.6;
+          let lookZ = 3.2;
+          let dist = (cur.mode === "bartv" ? 36 : 40) / zoom;
           if (cur.mode === "protest" && cur.verdict) {
             const m =
               cur.course.marks.find((mk) => mk.id === cur.verdict?.markId) ??
