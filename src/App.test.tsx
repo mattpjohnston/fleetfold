@@ -59,7 +59,9 @@ describe("FleetFold App", () => {
     await flush();
 
     expect(container.textContent).toContain("Imported 1 track(s)");
-    expect(container.textContent).toContain("geofence-clipped");
+    expect(container.textContent).toContain(
+      "clipped to water box / ±10 min window",
+    );
 
     container.querySelector<HTMLButtonElement>("#mode-protest")?.click();
     await flush();

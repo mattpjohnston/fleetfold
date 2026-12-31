@@ -7,9 +7,11 @@ import {
 } from "./data/carrickfergusDemo";
 import { exportVerticalRecap } from "./lib/recapExport";
 import {
+  computeCourseWaterGeofence,
   evaluateFleetRace,
   evaluateMarkRoomIncident,
   type HandicapEntry,
+  inferUploadClipWindow,
   parseHandicapCsv,
 } from "./lib/sailingEngine";
 import {
@@ -202,28 +204,43 @@ export function App() {
   const [playing, setPlaying] = createSignal(false);
   const [recapDurationS, setRecapDurationS] = createSignal<45 | 10>(45);
   const [exportingRecap, setExportingRecap] = createSignal(false);
+  const [gunOverrideText, setGunOverrideText] = createSignal("");
 
   let glCanvas: HTMLCanvasElement | null = null;
   let hudCanvas: HTMLCanvasElement | null = null;
   let renderFrameNow: (() => void) | null = null;
 
-  const COURSE_GEOFENCE = (() => {
-    const pts = [
-      ...CARRICKFERGUS_COURSE.startLine,
-      ...CARRICKFERGUS_COURSE.marks,
-    ];
-    const pad = 0.018;
-    return {
-      minLat: Math.min(...pts.map((p) => p.lat)) - pad,
-      maxLat: Math.max(...pts.map((p) => p.lat)) + pad,
-      minLon: Math.min(...pts.map((p) => p.lon)) - pad,
-      maxLon: Math.max(...pts.map((p) => p.lon)) + pad,
-    };
-  })();
+  const WATER_GEOFENCE = computeCourseWaterGeofence(CARRICKFERGUS_COURSE);
 
-  const analysis = createMemo(() =>
-    evaluateFleetRace(tracks(), CARRICKFERGUS_COURSE, handicaps()),
-  );
+  const parseGunOverrideMs = (baseDateMs: number): number | undefined => {
+    const raw = gunOverrideText().trim();
+    if (!raw) return undefined;
+    const m = /^(\d{2}):(\d{2})(?::(\d{2}))?$/.exec(raw);
+    if (!m) return undefined;
+    const d = new Date(baseDateMs);
+    const ms = Date.UTC(
+      d.getUTCFullYear(),
+      d.getUTCMonth(),
+      d.getUTCDate(),
+      Number.parseInt(m[1]!, 10),
+      Number.parseInt(m[2]!, 10),
+      m[3] ? Number.parseInt(m[3], 10) : 0,
+    );
+    return Number.isFinite(ms) ? ms : undefined;
+  };
+
+  const analysis = createMemo(() => {
+    const curTracks = tracks();
+    const firstTs =
+      curTracks[0]?.points[0]?.timestampMs ?? Date.UTC(2026, 6, 8, 18, 0, 0);
+    const gunMs = isSynthetic() ? undefined : parseGunOverrideMs(firstTs);
+    return evaluateFleetRace(
+      curTracks,
+      CARRICKFERGUS_COURSE,
+      handicaps(),
+      gunMs !== undefined ? { raceStartMs: gunMs } : undefined,
+    );
+  });
   const boatIds = createMemo(() =>
     Object.keys(analysis().boatSamplesById).sort(),
   );
@@ -274,8 +291,12 @@ export function App() {
       raw: ReturnType<typeof parseGpxTrack>;
     }[] = [];
     const skipped: string[] = [];
+    const usedIds = new Map<string, number>();
     for (const file of files) {
-      const boatId = file.name.replace(/\.(gpx|fit)$/i, "").toUpperCase();
+      const baseId = file.name.replace(/\.(gpx|fit)$/i, "").toUpperCase();
+      const count = (usedIds.get(baseId) ?? 0) + 1;
+      usedIds.set(baseId, count);
+      const boatId = count === 1 ? baseId : `${baseId}#${count}`;
       try {
         const raw = file.name.toLowerCase().endsWith(".fit")
           ? parseFitTrack(await file.arrayBuffer(), boatId)
@@ -291,25 +312,24 @@ export function App() {
     }
     input.value = "";
 
-    // Derive the race time window strictly from points inside the course geofence (never track self-bounds).
-    const inBoxTimes: number[] = [];
-    for (const item of parsed) {
-      for (const p of item.raw) {
-        if (
-          p.lat >= COURSE_GEOFENCE.minLat &&
-          p.lat <= COURSE_GEOFENCE.maxLat &&
-          p.lon >= COURSE_GEOFENCE.minLon &&
-          p.lon <= COURSE_GEOFENCE.maxLon
-        ) {
-          inBoxTimes.push(p.timestampMs);
-        }
-      }
+    let sampleBaseMs = Date.UTC(2026, 6, 8, 18, 0, 0);
+    if (parsed.length > 0 && parsed[0]!.raw.length > 0) {
+      sampleBaseMs = parsed[0]!.raw[0]!.timestampMs;
     }
+    const explicitGunMs = parseGunOverrideMs(sampleBaseMs);
+    const clipWin = inferUploadClipWindow(
+      parsed.map((item) => item.raw),
+      CARRICKFERGUS_COURSE,
+      WATER_GEOFENCE,
+      explicitGunMs,
+    );
     const loaded: SanitizedTrack[] = [];
-    if (inBoxTimes.length > 0) {
-      const startMs = Math.min(...inBoxTimes);
-      const finishMs = Math.max(...inBoxTimes);
-      const windowBounds = { ...COURSE_GEOFENCE, startMs, finishMs };
+    if (clipWin !== null) {
+      const windowBounds = {
+        ...WATER_GEOFENCE,
+        startMs: clipWin.startMs,
+        finishMs: clipWin.finishMs,
+      };
       for (const item of parsed) {
         const clipped = clipAndSanitizeTrack(
           item.raw,
@@ -317,30 +337,38 @@ export function App() {
           item.boatId,
         );
         if (clipped.points.length === 0) {
-          skipped.push(`${item.fileName} (outside course geofence)`);
+          skipped.push(`${item.fileName} (outside water box or race window)`);
           continue;
         }
         loaded.push(clipped);
       }
     } else {
       for (const item of parsed) {
-        skipped.push(`${item.fileName} (outside course geofence)`);
+        skipped.push(`${item.fileName} (outside water box)`);
       }
     }
 
     if (loaded.length > 0) {
       const sortedIds = loaded.map((t) => t.boatId).sort();
-      const firstStart = Math.min(
-        ...loaded.map((t) => t.points[0]!.timestampMs),
-      );
+      let firstStart = Number.POSITIVE_INFINITY;
+      for (const t of loaded) {
+        const ts = t.points[0]!.timestampMs;
+        if (ts < firstStart) firstStart = ts;
+      }
       setTracks(loaded);
       setIsSynthetic(false);
       setSampleIndex(0);
       setIncidentTsMs(firstStart);
       setInsideBoatId(sortedIds[0]!);
       setOutsideBoatId(sortedIds[1] ?? sortedIds[0]!);
+      const gunLbl =
+        clipWin?.source === "explicit"
+          ? "operator gun"
+          : clipWin?.source === "crossing_estimate"
+            ? "estimated line crossing"
+            : "first-fix fallback";
       setStatusNote(
-        `Imported ${loaded.length} track(s); biometrics stripped and geofence-clipped.${skipped.length > 0 ? ` Skipped: ${skipped.join(", ")}.` : ""}`,
+        `Imported ${loaded.length} track(s) (${gunLbl}); biometrics stripped and clipped to water box / ±10 min window.${skipped.length > 0 ? ` Skipped: ${skipped.join(", ")}.` : ""}`,
       );
     } else {
       setStatusNote(
@@ -440,8 +468,9 @@ export function App() {
               FleetFold · 3D Sailing Fleet Replay
             </h1>
             <div {...stylex.attrs(s.meta)}>
-              {CARRICKFERGUS_COURSE.name} ·{" "}
-              {CARRICKFERGUS_COURSE.chartAttribution}
+              {isSynthetic()
+                ? `${CARRICKFERGUS_COURSE.name} · ${CARRICKFERGUS_COURSE.chartAttribution}`
+                : `Uploaded Fleet · Belfast Lough Marks · ${CARRICKFERGUS_COURSE.chartAttribution}`}
             </div>
           </div>
 
@@ -515,6 +544,7 @@ export function App() {
             <button
               id="fleet-24-btn"
               type="button"
+              disabled={exportingRecap()}
               aria-pressed={
                 fleetSize() === 24 && isSynthetic() ? "true" : "false"
               }
@@ -529,6 +559,7 @@ export function App() {
             <button
               id="fleet-60-btn"
               type="button"
+              disabled={exportingRecap()}
               aria-pressed={
                 fleetSize() === 60 && isSynthetic() ? "true" : "false"
               }
@@ -543,6 +574,7 @@ export function App() {
             <button
               id="play-toggle"
               type="button"
+              disabled={exportingRecap()}
               {...stylex.attrs(s.btn)}
               onClick={() => setPlaying((p) => !p)}
             >
@@ -555,6 +587,7 @@ export function App() {
                 type="file"
                 multiple
                 accept=".gpx,.fit"
+                disabled={exportingRecap()}
                 {...stylex.attrs(s.fileInput)}
                 onChange={(ev) => void handleTrackFiles(ev)}
               />
@@ -565,8 +598,22 @@ export function App() {
                 id="handicap-upload"
                 type="file"
                 accept=".csv,.blw,text/csv"
+                disabled={exportingRecap()}
                 {...stylex.attrs(s.fileInput)}
                 onChange={(ev) => void handleHandicapFile(ev)}
+              />
+            </label>
+            <label {...stylex.attrs(s.row)}>
+              <span {...stylex.attrs(s.meta)}>Gun UTC</span>
+              <input
+                id="race-gun-input"
+                type="text"
+                placeholder="HH:MM:SS"
+                aria-label="Optional race gun UTC time"
+                disabled={exportingRecap()}
+                value={gunOverrideText()}
+                {...stylex.attrs(s.btn)}
+                onInput={(ev) => setGunOverrideText(ev.currentTarget.value)}
               />
             </label>
             <select
@@ -713,8 +760,32 @@ export function App() {
               }}
             />
             <label {...stylex.attrs(s.meta)}>
-              Race clock: {Math.floor(sampleIndex() / 60)}m
-              {String(sampleIndex() % 60).padStart(2, "0")}s ·{" "}
+              Race clock:{" "}
+              {(() => {
+                const curTs =
+                  analysis().sampleTimesMs[
+                    Math.max(
+                      0,
+                      Math.min(
+                        analysis().sampleTimesMs.length - 1,
+                        sampleIndex(),
+                      ),
+                    )
+                  ] ?? analysis().raceStartMs;
+                const relS = Math.round(
+                  (curTs - analysis().raceStartMs) / 1000,
+                );
+                const sign = relS < 0 ? "-" : "";
+                const absS = Math.abs(relS);
+                return `${sign}${Math.floor(absS / 60)}m${String(absS % 60).padStart(2, "0")}s`;
+              })()}{" "}
+              (
+              {analysis().raceStartSource === "explicit"
+                ? "gun set"
+                : analysis().raceStartSource === "crossing_estimate"
+                  ? "gun est."
+                  : "first fix"}
+              ) ·{" "}
               {activeWind()?.status === "ok"
                 ? `Inferred wind ${activeWind()!.inferredTwdDeg}° (${activeWind()!.shiftFromStartDeg! >= 0 ? "+" : ""}${activeWind()!.shiftFromStartDeg}° shift, ${activeWind()!.portCount}P/${activeWind()!.starboardCount}S)`
                 : "Wind shift: insufficient upwind tacks"}

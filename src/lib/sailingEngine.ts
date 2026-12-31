@@ -1,4 +1,4 @@
-import type { SanitizedTrack } from "./trackParsers";
+import type { RawTrackPoint, SanitizedTrack } from "./trackParsers";
 
 export interface GeoPoint {
   lat: number;
@@ -42,6 +42,7 @@ export interface BoatSampleState {
   x: number;
   z: number;
   headingDeg: number;
+  headingValid: boolean;
   sogMps: number;
   gpsErrorM: number;
   isDropout: boolean;
@@ -105,6 +106,7 @@ export interface MarkRoomVerdict {
 export interface FleetRaceAnalysis {
   startMs: number;
   raceStartMs: number;
+  raceStartSource: "explicit" | "crossing_estimate" | "first_fix_fallback";
   endMs: number;
   durationS: number;
   sampleTimesMs: number[];
@@ -247,6 +249,197 @@ function classifyTack(
   return "downwind";
 }
 
+export function computeCourseWaterGeofence(course: SailingCourse): {
+  minLat: number;
+  maxLat: number;
+  minLon: number;
+  maxLon: number;
+} {
+  const coursePts = [...course.startLine, ...course.marks];
+  let minLat = Number.POSITIVE_INFINITY;
+  let maxLat = Number.NEGATIVE_INFINITY;
+  let minLon = Number.POSITIVE_INFINITY;
+  let maxLon = Number.NEGATIVE_INFINITY;
+  for (const p of coursePts) {
+    if (p.lat < minLat) minLat = p.lat;
+    if (p.lat > maxLat) maxLat = p.lat;
+    if (p.lon < minLon) minLon = p.lon;
+    if (p.lon > maxLon) maxLon = p.lon;
+  }
+  const latPad = 0.008;
+  const lonPad = 0.012;
+  // Cap northern edge strictly south of the modelled shoreline so ashore town fixes are dropped.
+  let shoreMinLat = Number.POSITIVE_INFINITY;
+  for (const poly of course.shorelinePolygons) {
+    for (const p of poly) {
+      if (p.lat < shoreMinLat) shoreMinLat = p.lat;
+    }
+  }
+  const waterNorthCap = Number.isFinite(shoreMinLat)
+    ? shoreMinLat - 0.0005
+    : maxLat + latPad;
+  return {
+    minLat: minLat - latPad,
+    maxLat: Math.min(maxLat + latPad, waterNorthCap),
+    minLon: minLon - lonPad,
+    maxLon: maxLon + lonPad,
+  };
+}
+
+function detectStartLineCrossingMs(
+  pts: readonly { timestampMs: number; x: number; z: number }[],
+  course: SailingCourse,
+): number | null {
+  if (pts.length < 2) return null;
+  const a = projectWgs84ToEnu(
+    course.startLine[0].lat,
+    course.startLine[0].lon,
+    course.origin.lat,
+    course.origin.lon,
+  );
+  const b = projectWgs84ToEnu(
+    course.startLine[1].lat,
+    course.startLine[1].lon,
+    course.origin.lat,
+    course.origin.lon,
+  );
+  const midX = (a.x + b.x) * 0.5;
+  const midZ = (a.z + b.z) * 0.5;
+  const lx = b.x - a.x;
+  const lz = b.z - a.z;
+  const len = Math.hypot(lx, lz);
+  if (len < 1) return null;
+  const firstMark =
+    course.marks.find((m) => m.id === course.roundingSequence[0]) ??
+    course.marks[0]!;
+  const m1 = projectWgs84ToEnu(
+    firstMark.lat,
+    firstMark.lon,
+    course.origin.lat,
+    course.origin.lon,
+  );
+  let nx = -lz / len;
+  let nz = lx / len;
+  if ((m1.x - midX) * nx + (m1.z - midZ) * nz < 0) {
+    nx = -nx;
+    nz = -nz;
+  }
+
+  let lastCrossingMs: number | null = null;
+  for (let i = 1; i < pts.length; i += 1) {
+    const p0 = pts[i - 1]!;
+    const p1 = pts[i]!;
+    if (Math.hypot(p1.x - m1.x, p1.z - m1.z) <= 150) {
+      break;
+    }
+    if (p1.timestampMs - p0.timestampMs > 30_000) continue;
+    const s0 = (p0.x - midX) * nx + (p0.z - midZ) * nz;
+    const s1 = (p1.x - midX) * nx + (p1.z - midZ) * nz;
+    if (s0 <= 0 && s1 > 0) {
+      const alpha = -s0 / (s1 - s0);
+      const ix = p0.x + (p1.x - p0.x) * alpha;
+      const iz = p0.z + (p1.z - p0.z) * alpha;
+      const tLine = ((ix - a.x) * lx + (iz - a.z) * lz) / (len * len);
+      if (tLine >= -0.25 && tLine <= 1.25) {
+        lastCrossingMs = Math.round(
+          p0.timestampMs + (p1.timestampMs - p0.timestampMs) * alpha,
+        );
+      }
+    }
+  }
+  return lastCrossingMs;
+}
+
+const MAX_RACE_WINDOW_MS = 4 * 3_600_000;
+
+export function inferUploadClipWindow(
+  rawTracks: readonly (readonly RawTrackPoint[])[],
+  course: SailingCourse,
+  geofence: { minLat: number; maxLat: number; minLon: number; maxLon: number },
+  explicitGunMs?: number,
+): {
+  startMs: number;
+  finishMs: number;
+  source: "explicit" | "crossing_estimate" | "first_fix_fallback";
+} | null {
+  // Plain loops only: spreading >125k fixes into Math.min(...) overflows the JS call stack.
+  let minInBoxMs = Number.POSITIVE_INFINITY;
+  let maxInBoxMs = Number.NEGATIVE_INFINITY;
+  const crossings: number[] = [];
+  const finishCandidates: number[] = [];
+  const finishMarkId =
+    course.roundingSequence[course.roundingSequence.length - 1] ??
+    course.marks[0]!.id;
+  const finishMark =
+    course.marks.find((m) => m.id === finishMarkId) ?? course.marks[0]!;
+  const finEnu = projectWgs84ToEnu(
+    finishMark.lat,
+    finishMark.lon,
+    course.origin.lat,
+    course.origin.lon,
+  );
+
+  for (const raw of rawTracks) {
+    const inBoxEnu: { timestampMs: number; x: number; z: number }[] = [];
+    for (const p of raw) {
+      if (
+        p.lat >= geofence.minLat &&
+        p.lat <= geofence.maxLat &&
+        p.lon >= geofence.minLon &&
+        p.lon <= geofence.maxLon
+      ) {
+        if (p.timestampMs < minInBoxMs) minInBoxMs = p.timestampMs;
+        if (p.timestampMs > maxInBoxMs) maxInBoxMs = p.timestampMs;
+        const enu = projectWgs84ToEnu(
+          p.lat,
+          p.lon,
+          course.origin.lat,
+          course.origin.lon,
+        );
+        inBoxEnu.push({ timestampMs: p.timestampMs, x: enu.x, z: enu.z });
+      }
+    }
+    if (inBoxEnu.length >= 2) {
+      const c = detectStartLineCrossingMs(inBoxEnu, course);
+      if (c !== null) crossings.push(c);
+      for (let i = inBoxEnu.length - 1; i >= 0; i -= 1) {
+        const pt = inBoxEnu[i]!;
+        if (Math.hypot(pt.x - finEnu.x, pt.z - finEnu.z) <= 140) {
+          finishCandidates.push(pt.timestampMs);
+          break;
+        }
+      }
+    }
+  }
+
+  if (!Number.isFinite(minInBoxMs)) return null;
+  let startMs = minInBoxMs;
+  let source: "explicit" | "crossing_estimate" | "first_fix_fallback" =
+    "first_fix_fallback";
+  if (explicitGunMs !== undefined) {
+    startMs = explicitGunMs;
+    source = "explicit";
+  } else if (crossings.length > 0) {
+    crossings.sort((a, b) => a - b);
+    startMs = crossings[Math.floor(crossings.length / 2)]!;
+    source = "crossing_estimate";
+  }
+
+  const maxAllowedFinish = startMs + MAX_RACE_WINDOW_MS;
+  let finishMs = Math.min(maxInBoxMs, maxAllowedFinish);
+  let bestFinish = Number.NEGATIVE_INFINITY;
+  for (const fc of finishCandidates) {
+    if (fc > startMs && fc <= maxAllowedFinish && fc > bestFinish) {
+      bestFinish = fc;
+    }
+  }
+  if (Number.isFinite(bestFinish)) {
+    finishMs = bestFinish;
+  }
+  if (finishMs <= startMs) finishMs = startMs + 60_000;
+  return { startMs, finishMs, source };
+}
+
 function sampleTrackAt(
   pts: readonly {
     timestampMs: number;
@@ -265,6 +458,7 @@ function sampleTrackAt(
       x: 0,
       z: 0,
       headingDeg: 0,
+      headingValid: false,
       sogMps: 0,
       gpsErrorM: 5,
       isDropout: true,
@@ -277,6 +471,7 @@ function sampleTrackAt(
       x: pts[0]!.x,
       z: pts[0]!.z,
       headingDeg: 0,
+      headingValid: false,
       sogMps: pts[0]!.sogMps ?? 0,
       gpsErrorM: pts[0]!.gpsErrorM,
       isDropout: pts[0]!.timestampMs - tMs > MAX_INTERP_GAP_MS,
@@ -290,6 +485,7 @@ function sampleTrackAt(
       x: last.x,
       z: last.z,
       headingDeg: 0,
+      headingValid: false,
       sogMps: last.sogMps ?? 0,
       gpsErrorM: last.gpsErrorM,
       isDropout: tMs - last.timestampMs > MAX_INTERP_GAP_MS,
@@ -314,6 +510,7 @@ function sampleTrackAt(
       x: a.x,
       z: a.z,
       headingDeg: 0,
+      headingValid: false,
       sogMps: 0,
       gpsErrorM: Math.max(a.gpsErrorM, b.gpsErrorM),
       isDropout: true,
@@ -328,18 +525,23 @@ function sampleTrackAt(
   const distM = Math.hypot(dx, dz);
   const sog = dtMs > 0 ? distM / (dtMs / 1000) : (a.sogMps ?? 0);
   // Heading clockwise from North (-Z): atan2(east, north) = atan2(dx, -dz)
-  const headingDeg =
-    distM > 0.05 ? normDeg(Math.atan2(dx, -dz) * RAD_TO_DEG) : 0;
+  const headingValid = distM > 0.05;
+  const headingDeg = headingValid
+    ? normDeg(Math.atan2(dx, -dz) * RAD_TO_DEG)
+    : 0;
   const gpsErrorM = Math.max(a.gpsErrorM, b.gpsErrorM);
   return {
     boatId,
     x,
     z,
     headingDeg,
+    headingValid,
     sogMps: sog,
     gpsErrorM,
     isDropout: false,
-    tack: classifyTack(headingDeg, approxTwdDeg, sog),
+    tack: headingValid
+      ? classifyTack(headingDeg, approxTwdDeg, sog)
+      : "unknown",
   };
 }
 
@@ -464,6 +666,7 @@ export function evaluateFleetRace(
     return {
       startMs: 0,
       raceStartMs: 0,
+      raceStartSource: "first_fix_fallback",
       endMs: 0,
       durationS: 0,
       sampleTimesMs: [],
@@ -504,22 +707,21 @@ export function evaluateFleetRace(
     Math.atan2(m1Enu.x - sMid.x, -(m1Enu.z - sMid.z)) * RAD_TO_DEG,
   );
 
-  // Derive race start gun from explicit option or median first crossing near the start line.
+  // Derive race start gun from explicit option or median oriented crossing of the start line toward Mark 1.
   let raceStartMs = opts?.raceStartMs ?? startMs;
+  let raceStartSource: FleetRaceAnalysis["raceStartSource"] =
+    opts?.raceStartMs !== undefined ? "explicit" : "first_fix_fallback";
   if (opts?.raceStartMs === undefined) {
     const startCrossings: number[] = [];
     for (const tr of tracks) {
       const pts = projectedByBoat[tr.boatId] ?? [];
-      for (const p of pts) {
-        if (Math.hypot(p.x - sMid.x, p.z - sMid.z) <= 100) {
-          startCrossings.push(p.timestampMs);
-          break;
-        }
-      }
+      const crossing = detectStartLineCrossingMs(pts, course);
+      if (crossing !== null) startCrossings.push(crossing);
     }
     if (startCrossings.length > 0) {
       startCrossings.sort((a, b) => a - b);
       raceStartMs = startCrossings[Math.floor(startCrossings.length / 2)]!;
+      raceStartSource = "crossing_estimate";
     }
   }
 
@@ -636,6 +838,7 @@ export function evaluateFleetRace(
   return {
     startMs,
     raceStartMs,
+    raceStartSource,
     endMs,
     durationS,
     sampleTimesMs,
@@ -705,7 +908,13 @@ export function evaluateMarkRoomIncident(
 
   const inside = findSample(opts.insideBoatId, opts.timestampMs);
   const outside = findSample(opts.outsideBoatId, opts.timestampMs + skew);
-  if (!inside || !outside || inside.isDropout || outside.isDropout) {
+  if (
+    !inside ||
+    !outside ||
+    inside.isDropout ||
+    outside.isDropout ||
+    !outside.headingValid
+  ) {
     return {
       insideBoatId: opts.insideBoatId,
       outsideBoatId: opts.outsideBoatId,

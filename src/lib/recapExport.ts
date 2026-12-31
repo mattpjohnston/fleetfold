@@ -156,11 +156,11 @@ export async function exportVerticalRecap(opts: {
       });
 
       ctx.fillStyle = "#9db3c6";
-      ctx.font = "500 15px 'Paper Mono', monospace";
+      ctx.font = "500 13px 'Paper Mono', monospace";
       ctx.fillText(
         opts.isSynthetic
-          ? "SYNTHETIC DEMO · POST-RACE ONLY · RRS RULE 41 · NOT FOR NAVIGATION"
-          : "USER TRACKS · POST-RACE ONLY · RRS RULE 41 · NOT FOR NAVIGATION",
+          ? "SYNTHETIC · OSM coastline · ODbL · RRS RULE 41 · NOT FOR NAVIGATION"
+          : "USER TRACKS · OSM coastline · ODbL · RRS RULE 41 · NOT FOR NAVIGATION",
         36,
         1228,
       );

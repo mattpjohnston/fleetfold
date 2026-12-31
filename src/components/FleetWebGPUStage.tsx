@@ -421,6 +421,7 @@ export function FleetWebGPUStage(props: FleetWebGPUStageProps) {
 
         interface BoatRig {
           group: ThreeGroup;
+          hullMesh: ThreeMesh;
           bodyMat: ThreeMeshStandardMaterial;
           ringMesh: ThreeMesh;
           trailLine: ThreeLine;
@@ -435,15 +436,19 @@ export function FleetWebGPUStage(props: FleetWebGPUStageProps) {
             emissive: "#0284c7",
             emissiveIntensity: 0.45,
           });
-          group.add(new Mesh(hullGeo, bodyMat));
+          const hullMesh = new Mesh(hullGeo, bodyMat);
+          group.add(hullMesh);
           const ringMat = new MeshBasicMaterial({
             color: "#38bdf8",
             side: DoubleSide,
             transparent: true,
-            opacity: 0.55,
+            opacity: 0.85,
+            depthTest: false,
           });
           const ringMesh = new Mesh(errRingGeo, ringMat);
-          ringMesh.position.y = 0.025;
+          // Render GPS error ring above the hull body (y = 0.02..0.10) so it is never occluded.
+          ringMesh.position.y = 0.14;
+          ringMesh.renderOrder = 5;
           ringMesh.visible = false;
           group.add(ringMesh);
           group.visible = false;
@@ -462,6 +467,7 @@ export function FleetWebGPUStage(props: FleetWebGPUStageProps) {
           scene.add(trailLine);
           boatPool.push({
             group,
+            hullMesh,
             bodyMat,
             ringMesh,
             trailLine,
@@ -498,7 +504,11 @@ export function FleetWebGPUStage(props: FleetWebGPUStageProps) {
         const scratch = new Vector3();
 
         const renderNow = () => {
-          rafId = 0;
+          // Cancel any queued frame before repainting so resize never spawns duplicate Bar-TV loops.
+          if (rafId !== 0) {
+            cancelAnimationFrame(rafId);
+            rafId = 0;
+          }
           if (disposed) return;
           const cur = readLatest();
           scene.background = new Color(cur.isLight ? "#dbeafe" : "#061018");
@@ -568,9 +578,14 @@ export function FleetWebGPUStage(props: FleetWebGPUStageProps) {
             // After rotateX(+pi/2), bow points +Z (South); PI - heading aligns 0° with North (-Z).
             rig.group.rotation.y =
               Math.PI - (sample.headingDeg * Math.PI) / 180;
+            // Scale hulls to physical hullLengthM in Protest Room so 3.5-5m GPS rings stay clear.
+            const hullLenM = cur.analysis.boatMetaById[id]?.hullLengthM ?? 5.0;
+            rig.hullMesh.scale.setScalar(
+              cur.mode === "protest" ? (hullLenM * WORLD_SCALE) / 0.52 : 1.0,
+            );
             rig.group.visible = true;
 
-            const showRing = cur.showGpsRings || cur.mode === "protest";
+            const showRing = cur.showGpsRings;
             rig.ringMesh.visible = showRing;
             if (showRing) {
               // Exact meter-to-stage scale (no 3.5x visual inflation).

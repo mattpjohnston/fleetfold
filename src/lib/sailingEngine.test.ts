@@ -1,10 +1,12 @@
 import { describe, expect, it } from "vitest";
 import { generateSyntheticFleet } from "../data/carrickfergusDemo";
 import {
+  computeCourseWaterGeofence,
   correctedTimeS,
   estimateWindShifts,
   evaluateFleetRace,
   evaluateMarkRoomIncident,
+  inferUploadClipWindow,
   parseHandicapCsv,
   projectWgs84ToEnu,
 } from "./sailingEngine";
@@ -65,6 +67,7 @@ describe("Sailing engine: ENU, handicaps, wind shifts, protest room, 60-boat fle
             x: 0,
             z: 0,
             headingDeg: 40,
+            headingValid: true,
             sogMps: 3,
             gpsErrorM: 4,
             isDropout: false,
@@ -77,6 +80,7 @@ describe("Sailing engine: ENU, handicaps, wind shifts, protest room, 60-boat fle
             x: 0,
             z: 0,
             headingDeg: 320,
+            headingValid: true,
             sogMps: 3,
             gpsErrorM: 4,
             isDropout: false,
@@ -165,6 +169,7 @@ describe("Sailing engine: ENU, handicaps, wind shifts, protest room, 60-boat fle
             x: mark.x + 2,
             z: mark.z + 4,
             headingDeg: 0,
+            headingValid: true,
             sogMps: 3,
             gpsErrorM: 3.6,
             isDropout: false,
@@ -175,6 +180,7 @@ describe("Sailing engine: ENU, handicaps, wind shifts, protest room, 60-boat fle
             x: mark.x + 10,
             z: mark.z - 22,
             headingDeg: 0,
+            headingValid: true,
             sogMps: 3,
             gpsErrorM: 3.5,
             isDropout: false,
@@ -185,6 +191,7 @@ describe("Sailing engine: ENU, handicaps, wind shifts, protest room, 60-boat fle
             x: mark.x + 200,
             z: mark.z + 200,
             headingDeg: 0,
+            headingValid: true,
             sogMps: 3,
             gpsErrorM: 3.5,
             isDropout: false,
@@ -197,6 +204,7 @@ describe("Sailing engine: ENU, handicaps, wind shifts, protest room, 60-boat fle
             x: mark.x + 4,
             z: mark.z + 4,
             headingDeg: 0,
+            headingValid: true,
             sogMps: 3,
             gpsErrorM: 3.6,
             isDropout: false,
@@ -207,6 +215,7 @@ describe("Sailing engine: ENU, handicaps, wind shifts, protest room, 60-boat fle
             x: mark.x + 10,
             z: mark.z + 4,
             headingDeg: 0,
+            headingValid: true,
             sogMps: 3,
             gpsErrorM: 3.5,
             isDropout: false,
@@ -217,6 +226,7 @@ describe("Sailing engine: ENU, handicaps, wind shifts, protest room, 60-boat fle
             x: mark.x + 210,
             z: mark.z + 200,
             headingDeg: 0,
+            headingValid: true,
             sogMps: 3,
             gpsErrorM: 3.5,
             isDropout: false,
@@ -253,6 +263,27 @@ describe("Sailing engine: ENU, handicaps, wind shifts, protest room, 60-boat fle
       }).verdict,
     ).toBe("outside_zone");
 
+    // Stationary/invalid heading outside returns indeterminate instead of judging false 0° north
+    const stationaryAnalysis = {
+      ...fakeAnalysis,
+      boatSamplesById: {
+        A: fakeAnalysis.boatSamplesById.A!,
+        B: [
+          { ...fakeAnalysis.boatSamplesById.B![0]!, headingValid: false },
+          ...fakeAnalysis.boatSamplesById.B!.slice(1),
+        ],
+      },
+    };
+    expect(
+      evaluateMarkRoomIncident(stationaryAnalysis, fix24.course, {
+        insideBoatId: "A",
+        outsideBoatId: "B",
+        markId: "W",
+        timestampMs: 0,
+        hullLengthM: 10.1,
+      }).verdict,
+    ).toBe("indeterminate_within_gps_error");
+
     // True L1 circular median resists a single outlier heading inside a 60s window
     const times = Array.from({ length: 60 }, (_, i) => i * 1000);
     const makeTrack = (hdg: number, outlierAt0 = false) =>
@@ -261,6 +292,7 @@ describe("Sailing engine: ENU, handicaps, wind shifts, protest room, 60-boat fle
         x: 0,
         z: 0,
         headingDeg: outlierAt0 && i < 10 ? 75 : hdg,
+        headingValid: true,
         sogMps: 3,
         gpsErrorM: 3.5,
         isDropout: false,
@@ -281,5 +313,75 @@ describe("Sailing engine: ENU, handicaps, wind shifts, protest room, 60-boat fle
     );
     expect(wind[0]!.status).toBe("ok");
     expect(wind[0]!.inferredTwdDeg).toBeCloseTo(0, 0);
+
+    // Water-only geofence excludes Carrickfergus ashore fixes and handles 150k points without stack overflow
+    const waterBox = computeCourseWaterGeofence(fix24.course);
+    expect(waterBox.maxLat).toBeLessThan(54.716);
+    const baseMs = Date.UTC(2026, 6, 8, 18, 0, 0);
+    const huge = Array.from({ length: 150_000 }, (_, i) => ({
+      boatId: "HUGE",
+      timestampMs: baseMs + i * 100,
+      lat: i === 0 ? 54.725 : 54.71,
+      lon: -5.804,
+      sogMps: 2,
+      cogDeg: 180,
+      reportedAccuracyM: 3.5,
+      hdop: null,
+    }));
+    const winHuge = inferUploadClipWindow([huge], fix24.course, waterBox);
+    expect(winHuge).not.toBeNull();
+    expect(winHuge!.startMs).toBeGreaterThan(baseMs);
+
+    // Pre-start milling near start line followed by oriented crossing picks crossing time, not milling
+    const startA = fix24.course.startLine[0];
+    const startB = fix24.course.startLine[1];
+    const midLat = (startA.lat + startB.lat) / 2;
+    const midLon = (startA.lon + startB.lon) / 2;
+    const millingTrack = {
+      boatId: "MILL1",
+      clippedCount: 0,
+      biometricsStripped: true as const,
+      gapSegments: [],
+      points: [
+        // Milling north (pre-start side) of start line at t = 0..120s
+        {
+          timestampMs: baseMs,
+          lat: midLat + 0.0004,
+          lon: midLon,
+          sogMps: 1.5,
+          cogDeg: 180,
+          gpsErrorM: 3.5,
+        },
+        {
+          timestampMs: baseMs + 60_000,
+          lat: midLat + 0.0002,
+          lon: midLon,
+          sogMps: 1.5,
+          cogDeg: 180,
+          gpsErrorM: 3.5,
+        },
+        // Oriented crossing southward past line toward Mark 1 (south of start line in demo)
+        {
+          timestampMs: baseMs + 120_000,
+          lat: midLat + 0.0004,
+          lon: midLon,
+          sogMps: 3.0,
+          cogDeg: 180,
+          gpsErrorM: 3.5,
+        },
+        {
+          timestampMs: baseMs + 125_000,
+          lat: midLat - 0.0004,
+          lon: midLon,
+          sogMps: 3.0,
+          cogDeg: 180,
+          gpsErrorM: 3.5,
+        },
+      ],
+    };
+    const millAnalysis = evaluateFleetRace([millingTrack], fix24.course, []);
+    expect(millAnalysis.raceStartSource).toBe("crossing_estimate");
+    expect(millAnalysis.raceStartMs).toBeGreaterThan(baseMs + 115_000);
+    expect(millAnalysis.raceStartMs).toBeLessThan(baseMs + 130_000);
   });
 });
