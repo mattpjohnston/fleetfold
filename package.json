@@ -1,0 +1,35 @@
+{
+  "name": "fleetfold",
+  "private": true,
+  "type": "module",
+  "version": "0.1.0",
+  "scripts": {
+    "dev": "vite dev",
+    "build": "vite build",
+    "preview": "vite preview",
+    "typecheck": "tsc --noEmit",
+    "lint": "oxlint src",
+    "format": "oxfmt --write src",
+    "format:check": "oxfmt --check src",
+    "knip": "knip --exclude types",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@solidjs/web": "^2.0.6",
+    "@stylexjs/stylex": "^0.19.2",
+    "solid-js": "^2.0.6",
+    "three": "^0.188.0"
+  },
+  "devDependencies": {
+    "@solidjs/vite-plugin": "^3.0.1",
+    "@stylexjs/unplugin": "^0.19.2",
+    "@types/three": "^0.188.0",
+    "happy-dom": "^21.0.4",
+    "knip": "^6.58.0",
+    "oxfmt": "^0.84.0",
+    "oxlint": "^1.99.0",
+    "typescript": "^7.1.2",
+    "vite": "^8.4.6",
+    "vitest": "^5.1.2"
+  }
+}
