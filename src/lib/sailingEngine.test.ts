@@ -33,7 +33,16 @@ describe("Sailing engine: ENU, handicaps, wind shifts, protest room, 60-boat fle
       fix24.course,
       fix24.handicaps,
     );
-    expect(analysis.finishStandings.length).toBeGreaterThanOrEqual(20);
+    expect(analysis.finishStandingsByScheme.py.length).toBeGreaterThanOrEqual(
+      10,
+    );
+    expect(analysis.finishStandingsByScheme.tcc.length).toBeGreaterThanOrEqual(
+      10,
+    );
+    expect(
+      analysis.finishStandingsByScheme.py.length +
+        analysis.finishStandingsByScheme.tcc.length,
+    ).toBeGreaterThanOrEqual(20);
     expect(analysis.windShifts.some((w) => w.status === "ok")).toBe(true);
 
     const verdict = evaluateMarkRoomIncident(analysis, fix24.course, {
@@ -91,5 +100,186 @@ describe("Sailing engine: ENU, handicaps, wind shifts, protest room, 60-boat fle
       fix60.handicaps,
     );
     expect(Object.keys(analysis60.boatSamplesById)).toHaveLength(60);
+    // PY and TCC are ranked strictly separately (never mixed in one list)
+    expect(
+      analysis60.finishStandingsByScheme.py.every((r) => r.scheme === "py"),
+    ).toBe(true);
+    expect(
+      analysis60.finishStandingsByScheme.tcc.every((r) => r.scheme === "tcc"),
+    ).toBe(true);
+  });
+
+  it("halts retired boat scoring on missed mark, enforces mark-room GPS overlap/bounds, and uses L1 circular median", () => {
+    const fix24 = generateSyntheticFleet(24);
+    const first = fix24.tracks[0]!;
+    // Truncate boat 0 right after the first half of the race so it misses later marks
+    const truncated = {
+      ...first,
+      points: first.points.slice(0, Math.floor(first.points.length * 0.4)),
+    };
+    const retiredAnalysis = evaluateFleetRace(
+      [truncated, ...fix24.tracks.slice(1)],
+      fix24.course,
+      fix24.handicaps,
+      { raceStartMs: first.points[0]!.timestampMs + 60_000 },
+    );
+    expect(
+      retiredAnalysis.finishStandingsByScheme.py.some(
+        (r) => r.boatId === first.boatId,
+      ),
+    ).toBe(false);
+    expect(
+      retiredAnalysis.finishStandingsByScheme.tcc.some(
+        (r) => r.boatId === first.boatId,
+      ),
+    ).toBe(false);
+    expect(retiredAnalysis.raceStartMs).toBe(
+      first.points[0]!.timestampMs + 60_000,
+    );
+
+    // Out-of-range timestamp returns indeterminate instead of clamping to an unrelated moment
+    const oob = evaluateMarkRoomIncident(retiredAnalysis, fix24.course, {
+      insideBoatId: "GBR 4512",
+      outsideBoatId: "IRL 1720",
+      markId: "W",
+      timestampMs: retiredAnalysis.startMs - 10_000,
+      hullLengthM: 4.2,
+    });
+    expect(oob.verdict).toBe("indeterminate_within_gps_error");
+
+    // Synthetic overlapping GPS rings (sep <= combinedErr), clear_ahead, and outside_zone checks
+    const mark = projectWgs84ToEnu(
+      fix24.course.marks[0]!.lat,
+      fix24.course.marks[0]!.lon,
+      fix24.course.origin.lat,
+      fix24.course.origin.lon,
+    );
+    const fakeAnalysis = {
+      ...retiredAnalysis,
+      startMs: 0,
+      endMs: 2000,
+      boatSamplesById: {
+        A: [
+          {
+            boatId: "A",
+            x: mark.x + 2,
+            z: mark.z + 4,
+            headingDeg: 0,
+            sogMps: 3,
+            gpsErrorM: 3.6,
+            isDropout: false,
+            tack: "port" as const,
+          },
+          {
+            boatId: "A",
+            x: mark.x + 10,
+            z: mark.z - 22,
+            headingDeg: 0,
+            sogMps: 3,
+            gpsErrorM: 3.5,
+            isDropout: false,
+            tack: "port" as const,
+          },
+          {
+            boatId: "A",
+            x: mark.x + 200,
+            z: mark.z + 200,
+            headingDeg: 0,
+            sogMps: 3,
+            gpsErrorM: 3.5,
+            isDropout: false,
+            tack: "port" as const,
+          },
+        ],
+        B: [
+          {
+            boatId: "B",
+            x: mark.x + 4,
+            z: mark.z + 4,
+            headingDeg: 0,
+            sogMps: 3,
+            gpsErrorM: 3.6,
+            isDropout: false,
+            tack: "port" as const,
+          },
+          {
+            boatId: "B",
+            x: mark.x + 10,
+            z: mark.z + 4,
+            headingDeg: 0,
+            sogMps: 3,
+            gpsErrorM: 3.5,
+            isDropout: false,
+            tack: "port" as const,
+          },
+          {
+            boatId: "B",
+            x: mark.x + 210,
+            z: mark.z + 200,
+            headingDeg: 0,
+            sogMps: 3,
+            gpsErrorM: 3.5,
+            isDropout: false,
+            tack: "port" as const,
+          },
+        ],
+      },
+    };
+    expect(
+      evaluateMarkRoomIncident(fakeAnalysis, fix24.course, {
+        insideBoatId: "A",
+        outsideBoatId: "B",
+        markId: "W",
+        timestampMs: 0,
+        hullLengthM: 10.1,
+      }).verdict,
+    ).toBe("indeterminate_within_gps_error");
+    expect(
+      evaluateMarkRoomIncident(fakeAnalysis, fix24.course, {
+        insideBoatId: "A",
+        outsideBoatId: "B",
+        markId: "W",
+        timestampMs: 1000,
+        hullLengthM: 6.0,
+      }).verdict,
+    ).toBe("clear_ahead");
+    expect(
+      evaluateMarkRoomIncident(fakeAnalysis, fix24.course, {
+        insideBoatId: "A",
+        outsideBoatId: "B",
+        markId: "W",
+        timestampMs: 2000,
+        hullLengthM: 6.0,
+      }).verdict,
+    ).toBe("outside_zone");
+
+    // True L1 circular median resists a single outlier heading inside a 60s window
+    const times = Array.from({ length: 60 }, (_, i) => i * 1000);
+    const makeTrack = (hdg: number, outlierAt0 = false) =>
+      times.map((_, i) => ({
+        boatId: "x",
+        x: 0,
+        z: 0,
+        headingDeg: outlierAt0 && i < 10 ? 75 : hdg,
+        sogMps: 3,
+        gpsErrorM: 3.5,
+        isDropout: false,
+        tack: hdg < 180 ? ("port" as const) : ("starboard" as const),
+      }));
+    const wind = estimateWindShifts(
+      times,
+      {
+        P1: makeTrack(42, true),
+        P2: makeTrack(42),
+        P3: makeTrack(42),
+        S1: makeTrack(318),
+        S2: makeTrack(318),
+        S3: makeTrack(318),
+      },
+      0,
+      0,
+    );
+    expect(wind[0]!.status).toBe("ok");
+    expect(wind[0]!.inferredTwdDeg).toBeCloseTo(0, 0);
   });
 });

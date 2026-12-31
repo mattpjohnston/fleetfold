@@ -95,20 +95,26 @@ export interface MarkRoomVerdict {
   combinedErrorM: number;
   verdict:
     | "overlap_established"
+    | "clear_ahead"
     | "clear_astern"
+    | "outside_zone"
     | "indeterminate_within_gps_error";
   rule41Notice: "POST-RACE ADVISORY ONLY · NOT OFFICIAL RACE COMMITTEE EVIDENCE";
 }
 
 export interface FleetRaceAnalysis {
   startMs: number;
+  raceStartMs: number;
   endMs: number;
   durationS: number;
   sampleTimesMs: number[];
   boatSamplesById: Record<string, BoatSampleState[]>;
   roundingsBySeq: MarkRoundingRecord[][];
-  standingsBySeq: StandingRow[][];
+  standingsBySeq: StandingRow[];
+  standingsBySeqAll: StandingRow[][];
+  standingsBySchemeBySeq: { py: StandingRow[][]; tcc: StandingRow[][] };
   finishStandings: StandingRow[];
+  finishStandingsByScheme: { py: StandingRow[]; tcc: StandingRow[] };
   windShifts: WindShiftWindow[];
   boatMetaById: Record<string, HandicapEntry>;
 }
@@ -209,13 +215,22 @@ function angleDiffDeg(a: number, b: number): number {
 }
 
 function circularMedianDeg(anglesDeg: readonly number[]): number {
-  let sx = 0;
-  let sy = 0;
-  for (const a of anglesDeg) {
-    sx += Math.cos(a * DEG_TO_RAD);
-    sy += Math.sin(a * DEG_TO_RAD);
+  if (anglesDeg.length === 0) return 0;
+  if (anglesDeg.length === 1) return normDeg(anglesDeg[0]!);
+  // True L1 circular median minimizing sum of absolute shortest angular distances.
+  let best = normDeg(anglesDeg[0]!);
+  let bestLoss = Number.POSITIVE_INFINITY;
+  for (const cand of anglesDeg) {
+    let loss = 0;
+    for (const a of anglesDeg) {
+      loss += Math.abs(angleDiffDeg(a, cand));
+    }
+    if (loss < bestLoss) {
+      bestLoss = loss;
+      best = normDeg(cand);
+    }
   }
-  return normDeg(Math.atan2(sy, sx) * RAD_TO_DEG);
+  return best;
 }
 
 function classifyTack(
@@ -338,17 +353,28 @@ export function estimateWindShifts(
   const out: WindShiftWindow[] = [];
   let baselineTwd: number | null = null;
   for (let idx = 0; idx < sampleTimesMs.length; idx += 60) {
+    const winEnd = Math.min(sampleTimesMs.length, idx + 60);
     const tMs = sampleTimesMs[idx]!;
     const portAngles: number[] = [];
     const stbdAngles: number[] = [];
     for (const id of boatIds) {
-      const s = boatSamplesById[id]?.[idx];
-      if (!s || s.isDropout || s.sogMps < 1.5) continue;
-      const rel = angleDiffDeg(s.headingDeg, approxTwdDeg);
-      if (Math.abs(rel) > 78) continue;
-      // Upwind boat check: positive VMG along approxTwdDeg
-      if (rel >= 0) portAngles.push(s.headingDeg);
-      else stbdAngles.push(s.headingDeg);
+      const samples = boatSamplesById[id];
+      if (!samples) continue;
+      const boatPort: number[] = [];
+      const boatStbd: number[] = [];
+      for (let k = idx; k < winEnd; k += 1) {
+        const s = samples[k];
+        if (!s || s.isDropout || s.sogMps < 1.5) continue;
+        const rel = angleDiffDeg(s.headingDeg, approxTwdDeg);
+        if (Math.abs(rel) > 78) continue;
+        if (rel >= 0) boatPort.push(s.headingDeg);
+        else boatStbd.push(s.headingDeg);
+      }
+      if (boatPort.length > 0 && boatPort.length >= boatStbd.length) {
+        portAngles.push(circularMedianDeg(boatPort));
+      } else if (boatStbd.length > 0) {
+        stbdAngles.push(circularMedianDeg(boatStbd));
+      }
     }
     if (portAngles.length < 3 || stbdAngles.length < 3) {
       out.push({
@@ -364,7 +390,8 @@ export function estimateWindShifts(
     }
     const portMed = circularMedianDeg(portAngles);
     const stbdMed = circularMedianDeg(stbdAngles);
-    const inferred = circularMedianDeg([portMed, stbdMed]);
+    // Bisector of two tack medians is the circular midpoint, not a 2-point L1 tie.
+    const inferred = normDeg(portMed + angleDiffDeg(stbdMed, portMed) / 2);
     if (baselineTwd === null) baselineTwd = inferred;
     out.push({
       timestampMs: tMs,
@@ -384,6 +411,7 @@ export function evaluateFleetRace(
   tracks: readonly SanitizedTrack[],
   course: SailingCourse,
   handicaps: readonly HandicapEntry[],
+  opts?: { raceStartMs?: number },
 ): FleetRaceAnalysis {
   const boatMetaById: Record<string, HandicapEntry> = {};
   for (const h of handicaps) boatMetaById[h.boatId] = h;
@@ -435,13 +463,20 @@ export function evaluateFleetRace(
   if (!Number.isFinite(startMs) || endMs <= startMs) {
     return {
       startMs: 0,
+      raceStartMs: 0,
       endMs: 0,
       durationS: 0,
       sampleTimesMs: [],
       boatSamplesById: {},
       roundingsBySeq: course.roundingSequence.map(() => []),
-      standingsBySeq: course.roundingSequence.map(() => []),
+      standingsBySeq: [],
+      standingsBySeqAll: course.roundingSequence.map(() => []),
+      standingsBySchemeBySeq: {
+        py: course.roundingSequence.map(() => []),
+        tcc: course.roundingSequence.map(() => []),
+      },
       finishStandings: [],
+      finishStandingsByScheme: { py: [], tcc: [] },
       windShifts: [],
       boatMetaById,
     };
@@ -468,6 +503,25 @@ export function evaluateFleetRace(
   const approxTwdDeg = normDeg(
     Math.atan2(m1Enu.x - sMid.x, -(m1Enu.z - sMid.z)) * RAD_TO_DEG,
   );
+
+  // Derive race start gun from explicit option or median first crossing near the start line.
+  let raceStartMs = opts?.raceStartMs ?? startMs;
+  if (opts?.raceStartMs === undefined) {
+    const startCrossings: number[] = [];
+    for (const tr of tracks) {
+      const pts = projectedByBoat[tr.boatId] ?? [];
+      for (const p of pts) {
+        if (Math.hypot(p.x - sMid.x, p.z - sMid.z) <= 100) {
+          startCrossings.push(p.timestampMs);
+          break;
+        }
+      }
+    }
+    if (startCrossings.length > 0) {
+      startCrossings.sort((a, b) => a - b);
+      raceStartMs = startCrossings[Math.floor(startCrossings.length / 2)]!;
+    }
+  }
 
   const durationS = Math.ceil((endMs - startMs) / 1000);
   const sampleTimesMs: number[] = [];
@@ -497,11 +551,12 @@ export function evaluateFleetRace(
   for (const tr of tracks) {
     const meta = boatMetaById[tr.boatId]!;
     const pts = projectedByBoat[tr.boatId] ?? [];
-    let searchFrom = 0;
+    let searchFrom = pts.findIndex((p) => p.timestampMs >= raceStartMs);
+    if (searchFrom < 0) continue;
     for (let seqIdx = 0; seqIdx < course.roundingSequence.length; seqIdx += 1) {
       const markId = course.roundingSequence[seqIdx]!;
       const markPos = markEnuMap.get(markId);
-      if (!markPos) continue;
+      if (!markPos) break;
       let bestIdx = -1;
       let bestDist = Number.POSITIVE_INFINITY;
       for (let i = searchFrom; i < pts.length; i += 1) {
@@ -514,35 +569,39 @@ export function evaluateFleetRace(
           break;
         }
       }
-      if (bestIdx >= 0 && bestDist <= 140) {
-        const rp = pts[bestIdx]!;
-        const prevDt =
-          bestIdx > 0 ? rp.timestampMs - pts[bestIdx - 1]!.timestampMs : 1000;
-        const nextDt =
-          bestIdx + 1 < pts.length
-            ? pts[bestIdx + 1]!.timestampMs - rp.timestampMs
-            : 1000;
-        const elapsedS = (rp.timestampMs - startMs) / 1000;
-        roundingsBySeq[seqIdx]!.push({
-          boatId: tr.boatId,
-          markId,
-          sequenceIdx: seqIdx,
-          roundingMs: rp.timestampMs,
-          elapsedS,
-          correctedS: correctedTimeS(elapsedS, meta.scheme, meta.rating),
-          fixUncertaintyS: Math.max(0.5, Math.max(prevDt, nextDt) / 2000),
-          scheme: meta.scheme,
-          fleetClass: meta.fleetClass,
-        });
-        searchFrom = Math.min(pts.length - 1, bestIdx + 10);
+      if (bestIdx < 0 || bestDist > 140) {
+        // Missed mark or retired: halt sequence so the boat is never scored as a finisher.
+        break;
       }
+      const rp = pts[bestIdx]!;
+      const prevDt =
+        bestIdx > 0 ? rp.timestampMs - pts[bestIdx - 1]!.timestampMs : 1000;
+      const nextDt =
+        bestIdx + 1 < pts.length
+          ? pts[bestIdx + 1]!.timestampMs - rp.timestampMs
+          : 1000;
+      const elapsedS = Math.max(0, (rp.timestampMs - raceStartMs) / 1000);
+      roundingsBySeq[seqIdx]!.push({
+        boatId: tr.boatId,
+        markId,
+        sequenceIdx: seqIdx,
+        roundingMs: rp.timestampMs,
+        elapsedS,
+        correctedS: correctedTimeS(elapsedS, meta.scheme, meta.rating),
+        fixUncertaintyS: Math.max(0.5, Math.max(prevDt, nextDt) / 2000),
+        scheme: meta.scheme,
+        fleetClass: meta.fleetClass,
+      });
+      searchFrom = Math.min(pts.length - 1, bestIdx + 10);
     }
   }
 
-  const buildStandings = (
+  const rankScheme = (
     records: readonly MarkRoundingRecord[],
+    scheme: "py" | "tcc",
   ): StandingRow[] =>
-    [...records]
+    records
+      .filter((r) => r.scheme === scheme)
       .sort((a, b) => a.correctedS - b.correctedS)
       .map((rec, idx) => {
         const meta = boatMetaById[rec.boatId]!;
@@ -559,24 +618,34 @@ export function evaluateFleetRace(
         };
       });
 
-  const standingsBySeq = roundingsBySeq.map(buildStandings);
-  const finishStandings = standingsBySeq[standingsBySeq.length - 1] ?? [];
+  const pyStandingsBySeq = roundingsBySeq.map((r) => rankScheme(r, "py"));
+  const tccStandingsBySeq = roundingsBySeq.map((r) => rankScheme(r, "tcc"));
+  const standingsBySeqAll = pyStandingsBySeq.map((pyRows, i) =>
+    pyRows.length > 0 ? pyRows : tccStandingsBySeq[i]!,
+  );
+  const finishPy = pyStandingsBySeq[pyStandingsBySeq.length - 1] ?? [];
+  const finishTcc = tccStandingsBySeq[tccStandingsBySeq.length - 1] ?? [];
+  const finishStandings = finishPy.length > 0 ? finishPy : finishTcc;
   const windShifts = estimateWindShifts(
     sampleTimesMs,
     boatSamplesById,
     approxTwdDeg,
-    startMs,
+    raceStartMs,
   );
 
   return {
     startMs,
+    raceStartMs,
     endMs,
     durationS,
     sampleTimesMs,
     boatSamplesById,
     roundingsBySeq,
-    standingsBySeq,
+    standingsBySeq: standingsBySeqAll[0] ?? [],
+    standingsBySeqAll,
+    standingsBySchemeBySeq: { py: pyStandingsBySeq, tcc: tccStandingsBySeq },
     finishStandings,
+    finishStandingsByScheme: { py: finishPy, tcc: finishTcc },
     windShifts,
     boatMetaById,
   };
@@ -612,11 +681,26 @@ export function evaluateMarkRoomIncident(
   const findSample = (boatId: string, tMs: number): BoatSampleState | null => {
     const arr = analysis.boatSamplesById[boatId];
     if (!arr || arr.length === 0) return null;
-    const idx = Math.max(
-      0,
-      Math.min(arr.length - 1, Math.round((tMs - analysis.startMs) / 1000)),
-    );
-    return arr[idx] ?? null;
+    if (tMs < analysis.startMs - 1000 || tMs > analysis.endMs + 1000) {
+      return null;
+    }
+    const rawIdx = (tMs - analysis.startMs) / 1000;
+    const lo = Math.max(0, Math.min(arr.length - 1, Math.floor(rawIdx)));
+    const hi = Math.max(0, Math.min(arr.length - 1, Math.ceil(rawIdx)));
+    const a = arr[lo]!;
+    const b = arr[hi]!;
+    if (a.isDropout || b.isDropout) return a.isDropout ? a : b;
+    if (lo === hi) return a;
+    const f = Math.max(0, Math.min(1, rawIdx - lo));
+    return {
+      ...a,
+      x: a.x + (b.x - a.x) * f,
+      z: a.z + (b.z - a.z) * f,
+      headingDeg: normDeg(
+        a.headingDeg + angleDiffDeg(b.headingDeg, a.headingDeg) * f,
+      ),
+      gpsErrorM: Math.max(a.gpsErrorM, b.gpsErrorM),
+    };
   };
 
   const inside = findSample(opts.insideBoatId, opts.timestampMs);
@@ -653,11 +737,17 @@ export function evaluateMarkRoomIncident(
   const zoneMargin = Math.abs(Math.min(insideDist, outsideDist) - zoneRadiusM);
 
   let verdict: MarkRoomVerdict["verdict"];
-  if (
+  if (Math.min(insideDist, outsideDist) > zoneRadiusM + combinedErr) {
+    verdict = "outside_zone";
+  } else if (
+    sep <= combinedErr ||
     zoneMargin <= combinedErr ||
-    Math.abs(alongOffsetM + opts.hullLengthM) <= combinedErr
+    Math.abs(alongOffsetM + opts.hullLengthM) <= combinedErr ||
+    Math.abs(alongOffsetM - opts.hullLengthM) <= combinedErr
   ) {
     verdict = "indeterminate_within_gps_error";
+  } else if (alongOffsetM > opts.hullLengthM + combinedErr) {
+    verdict = "clear_ahead";
   } else if (alongOffsetM >= -opts.hullLengthM) {
     verdict = "overlap_established";
   } else {

@@ -35,4 +35,37 @@ describe("FleetFold App", () => {
       container.querySelector("#mode-bartv")?.getAttribute("aria-pressed"),
     ).toBe("true");
   });
+
+  it("clips out-of-bounds drive-home points on GPX upload and renders Protest Room safely", async () => {
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    cleanups.push(render(() => <App />, container));
+    await flush();
+
+    const gpx = `<?xml version="1.0" encoding="UTF-8"?>
+<gpx version="1.1"><trk><trkseg>
+  <trkpt lat="54.710" lon="-5.804"><time>2026-07-08T18:00:00Z</time></trkpt>
+  <trkpt lat="54.711" lon="-5.804"><time>2026-07-08T18:00:05Z</time></trkpt>
+  <trkpt lat="54.597" lon="-5.930"><time>2026-07-08T18:45:00Z</time></trkpt>
+</trkseg></trk></gpx>`;
+    const input = container.querySelector<HTMLInputElement>("#track-upload")!;
+    const file = new File([gpx], "gbr99.gpx", { type: "application/gpx+xml" });
+    Object.defineProperty(input, "files", {
+      value: [file],
+      configurable: true,
+    });
+    input.dispatchEvent(new Event("change", { bubbles: true }));
+    await flush();
+    await flush();
+
+    expect(container.textContent).toContain("Imported 1 track(s)");
+    expect(container.textContent).toContain("geofence-clipped");
+
+    container.querySelector<HTMLButtonElement>("#mode-protest")?.click();
+    await flush();
+    expect(container.textContent).toContain("POST-RACE ADVISORY ONLY");
+    expect(container.querySelector("#protest-inside")?.textContent).toContain(
+      "GBR99",
+    );
+  });
 });

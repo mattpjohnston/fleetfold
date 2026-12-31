@@ -190,6 +190,7 @@ export function App() {
   const [isSynthetic, setIsSynthetic] = createSignal(true);
   const [sampleIndex, setSampleIndex] = createSignal(408);
   const [markSeqIdx, setMarkSeqIdx] = createSignal(0);
+  const [activeScheme, setActiveScheme] = createSignal<"py" | "tcc">("py");
   const [showGpsRings, setShowGpsRings] = createSignal(true);
   const [insideBoatId, setInsideBoatId] = createSignal("GBR 4512");
   const [outsideBoatId, setOutsideBoatId] = createSignal("IRL 1720");
@@ -204,6 +205,21 @@ export function App() {
 
   let glCanvas: HTMLCanvasElement | null = null;
   let hudCanvas: HTMLCanvasElement | null = null;
+  let renderFrameNow: (() => void) | null = null;
+
+  const COURSE_GEOFENCE = (() => {
+    const pts = [
+      ...CARRICKFERGUS_COURSE.startLine,
+      ...CARRICKFERGUS_COURSE.marks,
+    ];
+    const pad = 0.018;
+    return {
+      minLat: Math.min(...pts.map((p) => p.lat)) - pad,
+      maxLat: Math.max(...pts.map((p) => p.lat)) + pad,
+      minLon: Math.min(...pts.map((p) => p.lon)) - pad,
+      maxLon: Math.max(...pts.map((p) => p.lon)) + pad,
+    };
+  })();
 
   const analysis = createMemo(() =>
     evaluateFleetRace(tracks(), CARRICKFERGUS_COURSE, handicaps()),
@@ -219,12 +235,17 @@ export function App() {
   const verdict = createMemo(() => {
     const a = analysis();
     if (!a.sampleTimesMs.length) return null;
+    const clampedIdx = Math.max(
+      0,
+      Math.min(a.sampleTimesMs.length - 1, sampleIndex()),
+    );
+    const activeTsMs = a.sampleTimesMs[clampedIdx] ?? incidentTsMs();
     const meta = a.boatMetaById[insideBoatId()];
     return evaluateMarkRoomIncident(a, CARRICKFERGUS_COURSE, {
       insideBoatId: insideBoatId(),
       outsideBoatId: outsideBoatId(),
       markId: "W",
-      timestampMs: incidentTsMs(),
+      timestampMs: activeTsMs,
       hullLengthM: meta?.hullLengthM ?? 6.0,
       clockSkewMs: clockSkewMs(),
     });
@@ -247,37 +268,85 @@ export function App() {
     const input = ev.currentTarget as HTMLInputElement;
     const files = Array.from(input.files ?? []);
     if (files.length === 0) return;
-    const loaded: SanitizedTrack[] = [];
+    const parsed: {
+      boatId: string;
+      fileName: string;
+      raw: ReturnType<typeof parseGpxTrack>;
+    }[] = [];
+    const skipped: string[] = [];
     for (const file of files) {
       const boatId = file.name.replace(/\.(gpx|fit)$/i, "").toUpperCase();
       try {
         const raw = file.name.toLowerCase().endsWith(".fit")
           ? parseFitTrack(await file.arrayBuffer(), boatId)
           : parseGpxTrack(await file.text(), boatId);
-        if (raw.length === 0) continue;
-        const startMs = raw[0]!.timestampMs;
-        const finishMs = raw[raw.length - 1]!.timestampMs;
-        const minLat = Math.min(...raw.map((p) => p.lat));
-        const maxLat = Math.max(...raw.map((p) => p.lat));
-        const minLon = Math.min(...raw.map((p) => p.lon));
-        const maxLon = Math.max(...raw.map((p) => p.lon));
-        loaded.push(
-          clipAndSanitizeTrack(
-            raw,
-            { minLat, maxLat, minLon, maxLon, startMs, finishMs },
-            boatId,
-          ),
-        );
+        if (raw.length === 0) {
+          skipped.push(`${file.name} (empty)`);
+          continue;
+        }
+        parsed.push({ boatId, fileName: file.name, raw });
       } catch {
-        setStatusNote(`Skipped unreadable track file: ${file.name}`);
+        skipped.push(`${file.name} (unreadable)`);
       }
     }
+    input.value = "";
+
+    // Derive the race time window strictly from points inside the course geofence (never track self-bounds).
+    const inBoxTimes: number[] = [];
+    for (const item of parsed) {
+      for (const p of item.raw) {
+        if (
+          p.lat >= COURSE_GEOFENCE.minLat &&
+          p.lat <= COURSE_GEOFENCE.maxLat &&
+          p.lon >= COURSE_GEOFENCE.minLon &&
+          p.lon <= COURSE_GEOFENCE.maxLon
+        ) {
+          inBoxTimes.push(p.timestampMs);
+        }
+      }
+    }
+    const loaded: SanitizedTrack[] = [];
+    if (inBoxTimes.length > 0) {
+      const startMs = Math.min(...inBoxTimes);
+      const finishMs = Math.max(...inBoxTimes);
+      const windowBounds = { ...COURSE_GEOFENCE, startMs, finishMs };
+      for (const item of parsed) {
+        const clipped = clipAndSanitizeTrack(
+          item.raw,
+          windowBounds,
+          item.boatId,
+        );
+        if (clipped.points.length === 0) {
+          skipped.push(`${item.fileName} (outside course geofence)`);
+          continue;
+        }
+        loaded.push(clipped);
+      }
+    } else {
+      for (const item of parsed) {
+        skipped.push(`${item.fileName} (outside course geofence)`);
+      }
+    }
+
     if (loaded.length > 0) {
+      const sortedIds = loaded.map((t) => t.boatId).sort();
+      const firstStart = Math.min(
+        ...loaded.map((t) => t.points[0]!.timestampMs),
+      );
       setTracks(loaded);
       setIsSynthetic(false);
       setSampleIndex(0);
+      setIncidentTsMs(firstStart);
+      setInsideBoatId(sortedIds[0]!);
+      setOutsideBoatId(sortedIds[1] ?? sortedIds[0]!);
       setStatusNote(
-        `Imported ${loaded.length} track(s); biometrics stripped and window-clipped.`,
+        `Imported ${loaded.length} track(s); biometrics stripped and geofence-clipped.${skipped.length > 0 ? ` Skipped: ${skipped.join(", ")}.` : ""}`,
+      );
+    } else {
+      setStatusNote(
+        skipped.length > 0
+          ? `No tracks imported. Skipped: ${skipped.join(", ")}.`
+          : "No valid tracks found.",
       );
     }
   };
@@ -303,6 +372,7 @@ export function App() {
       return;
     }
     const durationS = recapDurationS();
+    setPlaying(false);
     setExportingRecap(true);
     setStatusNote(`Recording ${durationS}s 9:16 highlight clip...`);
     try {
@@ -311,7 +381,10 @@ export function App() {
         hudCanvas,
         analysis: analysis(),
         courseName: CARRICKFERGUS_COURSE.name,
+        activeScheme: activeScheme(),
+        isSynthetic: isSynthetic(),
         onSeekSample: setSampleIndex,
+        onRenderFrame: renderFrameNow,
         durationMs: durationS * 1000,
       });
       const url = URL.createObjectURL(res.blob);
@@ -333,13 +406,13 @@ export function App() {
   };
 
   createEffect(
-    () => mode() === "bartv" || playing(),
+    () => (mode() === "bartv" || playing()) && !exportingRecap(),
     (active) => {
       if (!active) return;
       const id = setInterval(() => {
         const maxIdx = Math.max(1, analysis().sampleTimesMs.length - 1);
-        setSampleIndex((prev) => (prev + 15) % maxIdx);
-      }, 250);
+        setSampleIndex((prev) => (prev + 3) % maxIdx);
+      }, 200);
       return () => clearInterval(id);
     },
   );
@@ -351,8 +424,11 @@ export function App() {
   };
 
   const activeStandings = () => {
-    const seq = analysis().standingsBySeq[markSeqIdx()];
-    return seq && seq.length > 0 ? seq : analysis().finishStandings;
+    const bySeq = analysis().standingsBySchemeBySeq[activeScheme()];
+    const seq = bySeq[markSeqIdx()];
+    return seq && seq.length > 0
+      ? seq
+      : analysis().finishStandingsByScheme[activeScheme()];
   };
 
   return (
@@ -384,6 +460,7 @@ export function App() {
             <button
               id="mode-replay"
               type="button"
+              disabled={exportingRecap()}
               aria-pressed={mode() === "replay" ? "true" : "false"}
               {...stylex.attrs(s.btn, mode() === "replay" && s.btnActive)}
               onClick={() => setMode("replay")}
@@ -393,6 +470,7 @@ export function App() {
             <button
               id="mode-bartv"
               type="button"
+              disabled={exportingRecap()}
               aria-pressed={mode() === "bartv" ? "true" : "false"}
               {...stylex.attrs(s.btn, mode() === "bartv" && s.btnActive)}
               onClick={() => setMode("bartv")}
@@ -402,13 +480,21 @@ export function App() {
             <button
               id="mode-protest"
               type="button"
+              disabled={exportingRecap()}
               aria-pressed={mode() === "protest" ? "true" : "false"}
               {...stylex.attrs(s.btn, mode() === "protest" && s.btnActive)}
               onClick={() => {
                 setMode("protest");
-                setSampleIndex(
-                  Math.round((incidentTsMs() - analysis().startMs) / 1000),
-                );
+                if (isSynthetic()) {
+                  const maxIdx = Math.max(
+                    0,
+                    analysis().sampleTimesMs.length - 1,
+                  );
+                  const idx = Math.round(
+                    (incidentTsMs() - analysis().startMs) / 1000,
+                  );
+                  setSampleIndex(Math.max(0, Math.min(maxIdx, idx)));
+                }
               }}
             >
               Protest Room
@@ -584,12 +670,20 @@ export function App() {
                       s.badge,
                       v().verdict === "indeterminate_within_gps_error"
                         ? s.badgeWarn
-                        : s.badgeOk,
+                        : v().verdict === "outside_zone"
+                          ? s.badge
+                          : s.badgeOk,
                     )}
                   >
                     {v().verdict === "indeterminate_within_gps_error"
                       ? "INDETERMINATE (WITHIN GPS ERROR)"
-                      : v().verdict.toUpperCase()}
+                      : v().verdict === "outside_zone"
+                        ? "OUTSIDE ZONE"
+                        : v().verdict === "clear_ahead"
+                          ? "CLEAR AHEAD"
+                          : v().verdict === "overlap_established"
+                            ? "OVERLAP ESTABLISHED"
+                            : "CLEAR ASTERN"}
                   </span>
                   <span {...stylex.attrs(s.meta)}>
                     Zone {v().zoneRadiusM.toFixed(1)}m · Separation{" "}
@@ -612,9 +706,10 @@ export function App() {
               isLightTheme={isLight()}
               showGpsRings={showGpsRings()}
               verdict={verdict()}
-              onCanvasReady={(gl, hud) => {
+              onCanvasReady={(gl, hud, rfn) => {
                 glCanvas = gl;
                 hudCanvas = hud;
+                renderFrameNow = rfn ?? null;
               }}
             />
             <label {...stylex.attrs(s.meta)}>
@@ -639,8 +734,32 @@ export function App() {
 
           <aside {...stylex.attrs(s.panel)}>
             <h2 {...stylex.attrs(s.panelTitle)}>
-              Corrected Club Standings (PY &amp; BLYC TCC)
+              Corrected Club Standings (
+              {activeScheme() === "py" ? "Dinghy PY" : "Cruiser BLYC TCC"})
             </h2>
+            <div {...stylex.attrs(s.row)}>
+              <button
+                id="scheme-py"
+                type="button"
+                aria-pressed={activeScheme() === "py" ? "true" : "false"}
+                {...stylex.attrs(s.btn, activeScheme() === "py" && s.btnActive)}
+                onClick={() => setActiveScheme("py")}
+              >
+                Dinghy PY
+              </button>
+              <button
+                id="scheme-tcc"
+                type="button"
+                aria-pressed={activeScheme() === "tcc" ? "true" : "false"}
+                {...stylex.attrs(
+                  s.btn,
+                  activeScheme() === "tcc" && s.btnActive,
+                )}
+                onClick={() => setActiveScheme("tcc")}
+              >
+                Cruiser BLYC TCC
+              </button>
+            </div>
             <div {...stylex.attrs(s.row)}>
               <For each={CARRICKFERGUS_COURSE.roundingSequence}>
                 {(mk, idx) => (
