@@ -1,7 +1,7 @@
 # Security and Privacy Model
 
-1. **Client-side only:** Uploaded GPX, FIT, and handicap CSV files stay inside the browser tab. No track data leaves the machine.
-2. **Automatic geofence and time-window clipping:** `clipAndSanitizeTrack()` discards coordinates outside the race bounding box and timestamps outside `[start - 10 min, finish + 10 min]` so home driveways and harbour commutes are never held in memory after ingest.
-3. **Biometric field stripping:** `parseFitTrack()` and `parseGpxTrack()` extract only timestamp, latitude, longitude, speed over ground, and horizontal GPS accuracy. Heart rate, cadence, power, calories, and altitude/biometric extensions are discarded at parse time.
-4. **World Sailing RRS Rule 41 compliance:** FleetFold is strictly post-race and ashore only. Every Protest Room screen displays `POST-RACE ADVISORY ONLY · NOT OFFICIAL RACE COMMITTEE EVIDENCE`.
-5. **Chart attribution:** Coastal polygons carry `OSM coastline geometry · ODbL · NOT FOR NAVIGATION`. Do not add UKHO Admiralty chart tiles or scraped raster imagery.
+1. **Local-only processing:** Uploaded GPX, FIT, CSV track logs, custom JSON/CSV course files, and handicap CSV files stay inside the browser tab or local headless CLI (`fleetfold analyze`). No track data leaves the machine.
+2. **Automatic geofence and time-window clipping:** `clipAndSanitizeTrack()` discards coordinates outside the active course water geofence and timestamps outside `[start - 10 min, finish + 10 min]` so home driveways and harbour commutes are never held in memory after ingest. Importing a new custom course in the browser clears previously loaded tracks so out-of-box fixes are never retained under a different harbour.
+3. **Biometric field stripping:** `parseFitTrack()`, `parseGpxTrack()`, and `parseCsvTrack()` extract only allowlisted timestamp, latitude, longitude, speed over ground, course over ground, and horizontal GPS accuracy fields. Heart rate, cadence, power, calories, and altitude/biometric columns or extensions are discarded at parse time.
+4. **World Sailing RRS Rule 41 compliance:** FleetFold is strictly post-race and ashore only. Every Protest Room screen and CLI report displays `POST-RACE ADVISORY ONLY · NOT OFFICIAL RACE COMMITTEE EVIDENCE`.
+5. **Chart attribution:** Coastal polygons and imported club courses always carry `NOT FOR NAVIGATION` (default Carrickfergus demo uses `OSM coastline geometry · ODbL · NOT FOR NAVIGATION`). Do not add UKHO Admiralty chart tiles or scraped raster imagery.

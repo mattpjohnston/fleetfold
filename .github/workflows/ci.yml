@@ -30,3 +30,4 @@ jobs:
       - run: pnpm run knip
       - run: pnpm run test
       - run: pnpm run build
+      - run: pnpm run analyze --demo --json > /dev/null

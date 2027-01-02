@@ -2,6 +2,7 @@ import * as stylex from "@stylexjs/stylex";
 import { createEffect, createMemo, createSignal, For, Show } from "solid-js";
 import { FleetWebGPUStage } from "./components/FleetWebGPUStage";
 import { CARRICKFERGUS_COURSE, generateSyntheticFleet } from "./data/carrickfergusDemo";
+import { parseCourseText } from "./lib/courseParser";
 import {
   computeCourseWaterGeofence,
   evaluateFleetRace,
@@ -10,9 +11,11 @@ import {
   inferUploadClipWindow,
   parseGunUtcOverride,
   parseHandicapCsv,
+  type SailingCourse,
 } from "./lib/sailingEngine";
 import {
   clipAndSanitizeTrack,
+  parseCsvTrack,
   parseFitTrack,
   parseGpxTrack,
   type SanitizedTrack,
@@ -190,6 +193,7 @@ export function App() {
   const [mode, setMode] = createSignal<AppMode>("replay");
   const [isLight, setIsLight] = createSignal(false);
   const [fleetSize, setFleetSize] = createSignal<24 | 60>(24);
+  const [course, setCourse] = createSignal<SailingCourse>(CARRICKFERGUS_COURSE);
   const [tracks, setTracks] = createSignal<SanitizedTrack[]>(initial24.tracks);
   const [handicaps, setHandicaps] = createSignal<HandicapEntry[]>(initial24.handicaps);
   const [handicapsAreSynthetic, setHandicapsAreSynthetic] = createSignal(true);
@@ -207,7 +211,7 @@ export function App() {
   const [playing, setPlaying] = createSignal(false);
   const [gunOverrideText, setGunOverrideText] = createSignal("");
 
-  const WATER_GEOFENCE = computeCourseWaterGeofence(CARRICKFERGUS_COURSE);
+  const waterGeofence = createMemo(() => computeCourseWaterGeofence(course()));
 
   const gunBaseDateMs = createMemo(
     () => tracks()[0]?.points[0]?.timestampMs ?? Date.UTC(2026, 6, 8, 18, 0, 0),
@@ -228,7 +232,7 @@ export function App() {
     const gunMs = !isSynthetic() && gunRes.kind === "valid" ? gunRes.ms : undefined;
     return evaluateFleetRace(
       curTracks,
-      CARRICKFERGUS_COURSE,
+      course(),
       handicaps(),
       gunMs !== undefined ? { raceStartMs: gunMs } : undefined,
     );
@@ -244,7 +248,7 @@ export function App() {
     if (!a.sampleTimesMs.length) return null;
     const clampedIdx = Math.max(0, Math.min(a.sampleTimesMs.length - 1, sampleIndex()));
     const activeTsMs = a.sampleTimesMs[clampedIdx] ?? incidentTsMs();
-    return evaluateMarkRoomIncident(a, CARRICKFERGUS_COURSE, {
+    return evaluateMarkRoomIncident(a, course(), {
       insideBoatId: insideBoatId(),
       outsideBoatId: outsideBoatId(),
       markId: protestMarkId(),
@@ -256,16 +260,53 @@ export function App() {
   const loadSynthetic = (count: 24 | 60) => {
     const fix = generateSyntheticFleet(count);
     setFleetSize(count);
+    setCourse(CARRICKFERGUS_COURSE);
     setTracks(fix.tracks);
     setHandicaps(fix.handicaps);
     setHandicapsAreSynthetic(true);
     setIsSynthetic(true);
+    setMarkSeqIdx(0);
     setIncidentTsMs(fix.incidentTimestampMs);
     setInsideBoatId("GBR 4512");
     setOutsideBoatId("IRL 1720");
     setProtestMarkId("W");
     setSampleIndex(408);
     setStatusNote(`Loaded ${count}-boat Carrickfergus synthetic fleet.`);
+  };
+
+  const handleCourseFile = async (ev: Event) => {
+    const input = ev.currentTarget as HTMLInputElement;
+    const file = input.files?.[0];
+    if (!file) return;
+    try {
+      const hint = file.name.toLowerCase().endsWith(".json")
+        ? "json"
+        : file.name.toLowerCase().endsWith(".csv")
+          ? "csv"
+          : undefined;
+      const parsed = parseCourseText(await file.text(), hint);
+      const hadTracks = tracks().length > 0;
+      setCourse(parsed);
+      setMarkSeqIdx(0);
+      setProtestMarkId(parsed.roundingSequence[0] ?? parsed.marks[0]!.id);
+      if (hadTracks) {
+        setTracks([]);
+        setIsSynthetic(false);
+        setSampleIndex(0);
+        setPlaying(false);
+        if (handicapsAreSynthetic()) {
+          setHandicaps([]);
+          setHandicapsAreSynthetic(false);
+        }
+      }
+      setStatusNote(
+        `Loaded custom course "${parsed.name}" (${parsed.marks.length} marks, sequence ${parsed.roundingSequence.join("→")}).${hadTracks ? " Cleared previous tracks — please upload GPX/FIT/CSV tracks for this course." : ""}`,
+      );
+    } catch (err) {
+      setStatusNote(`Course import failed: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      input.value = "";
+    }
   };
 
   const handleTrackFiles = async (ev: Event) => {
@@ -279,26 +320,49 @@ export function App() {
     }[] = [];
     const skipped: string[] = [];
     const usedIds = new Map<string, number>();
+    const allocateBoatId = (rawId: string) => {
+      const count = (usedIds.get(rawId) ?? 0) + 1;
+      usedIds.set(rawId, count);
+      return count === 1 ? rawId : `${rawId}#${count}`;
+    };
     for (const file of files) {
-      const baseId = file.name.replace(/\.(gpx|fit)$/i, "").toUpperCase();
-      const count = (usedIds.get(baseId) ?? 0) + 1;
-      usedIds.set(baseId, count);
-      const boatId = count === 1 ? baseId : `${baseId}#${count}`;
+      const baseId = file.name.replace(/\.(gpx|fit|csv)$/i, "").toUpperCase();
       try {
-        const raw = file.name.toLowerCase().endsWith(".fit")
-          ? parseFitTrack(await file.arrayBuffer(), boatId)
-          : parseGpxTrack(await file.text(), boatId);
-        if (raw.length === 0) {
-          skipped.push(`${file.name} (empty)`);
-          continue;
+        const lower = file.name.toLowerCase();
+        if (lower.endsWith(".csv")) {
+          const rawAll = parseCsvTrack(await file.text(), baseId);
+          if (rawAll.length === 0) {
+            skipped.push(`${file.name} (empty)`);
+            continue;
+          }
+          const byBoat = new Map<string, ReturnType<typeof parseGpxTrack>>();
+          for (const pt of rawAll) {
+            const list = byBoat.get(pt.boatId);
+            if (list) list.push(pt);
+            else byBoat.set(pt.boatId, [pt]);
+          }
+          for (const [id, pts] of byBoat) {
+            parsed.push({ boatId: allocateBoatId(id), fileName: file.name, raw: pts });
+          }
+        } else {
+          const boatId = allocateBoatId(baseId);
+          const raw = lower.endsWith(".fit")
+            ? parseFitTrack(await file.arrayBuffer(), boatId)
+            : parseGpxTrack(await file.text(), boatId);
+          if (raw.length === 0) {
+            skipped.push(`${file.name} (empty)`);
+            continue;
+          }
+          parsed.push({ boatId, fileName: file.name, raw });
         }
-        parsed.push({ boatId, fileName: file.name, raw });
       } catch {
         skipped.push(`${file.name} (unreadable)`);
       }
     }
     input.value = "";
 
+    const curCourse = course();
+    const curGeofence = waterGeofence();
     let sampleBaseMs = Date.UTC(2026, 6, 8, 18, 0, 0);
     if (parsed.length > 0 && parsed[0]!.raw.length > 0) {
       sampleBaseMs = parsed[0]!.raw[0]!.timestampMs;
@@ -307,14 +371,14 @@ export function App() {
     const explicitGunMs = gunRes.kind === "valid" ? gunRes.ms : undefined;
     const clipWin = inferUploadClipWindow(
       parsed.map((item) => item.raw),
-      CARRICKFERGUS_COURSE,
-      WATER_GEOFENCE,
+      curCourse,
+      curGeofence,
       explicitGunMs,
     );
     const loaded: SanitizedTrack[] = [];
     if (clipWin !== null) {
       const windowBounds = {
-        ...WATER_GEOFENCE,
+        ...curGeofence,
         startMs: clipWin.startMs,
         finishMs: clipWin.finishMs,
       };
@@ -424,8 +488,8 @@ export function App() {
             <h1 {...stylex.attrs(s.title)}>FleetFold · 3D Sailing Fleet Replay</h1>
             <div {...stylex.attrs(s.meta)}>
               {isSynthetic()
-                ? `${CARRICKFERGUS_COURSE.name} · ${CARRICKFERGUS_COURSE.chartAttribution}`
-                : `Uploaded Fleet · Belfast Lough Marks · ${CARRICKFERGUS_COURSE.chartAttribution}`}
+                ? `${course().name} · ${course().chartAttribution}`
+                : `Uploaded Fleet · ${course().name} · ${course().chartAttribution}`}
             </div>
           </div>
 
@@ -433,7 +497,7 @@ export function App() {
             <span {...stylex.attrs(s.badge, s.badgeWarn)}>
               {isSynthetic()
                 ? "SYNTHETIC DEMO · NOT OFFICIAL CARRICKFERGUS SC RESULTS"
-                : "USER GPX/FIT TRACKS · BIOMETRICS STRIPPED"}
+                : "USER GPX/FIT/CSV TRACKS · BIOMETRICS STRIPPED"}
             </span>
             <span {...stylex.attrs(s.badge, s.badgePort)}>
               WORLD SAILING RRS RULE 41 · POST-RACE ASHORE ONLY
@@ -516,14 +580,24 @@ export function App() {
               {playing() ? "Pause" : "Play 15x"}
             </button>
             <label {...stylex.attrs(s.row)}>
-              <span {...stylex.attrs(s.meta)}>GPX/FIT</span>
+              <span {...stylex.attrs(s.meta)}>GPX/FIT/CSV</span>
               <input
                 id="track-upload"
                 type="file"
                 multiple
-                accept=".gpx,.fit"
+                accept=".gpx,.fit,.csv"
                 {...stylex.attrs(s.fileInput)}
                 onChange={(ev) => void handleTrackFiles(ev)}
+              />
+            </label>
+            <label {...stylex.attrs(s.row)}>
+              <span {...stylex.attrs(s.meta)}>Course JSON/CSV</span>
+              <input
+                id="course-upload"
+                type="file"
+                accept=".json,.csv,application/json,text/csv"
+                {...stylex.attrs(s.fileInput)}
+                onChange={(ev) => void handleCourseFile(ev)}
               />
             </label>
             <label {...stylex.attrs(s.row)}>
@@ -582,7 +656,7 @@ export function App() {
                   value={protestMarkId()}
                   onChange={(ev) => setProtestMarkId(ev.currentTarget.value)}
                 >
-                  <For each={CARRICKFERGUS_COURSE.marks}>
+                  <For each={course().marks}>
                     {(mk) => (
                       <option value={mk.id}>
                         {mk.id} · {mk.label}
@@ -685,7 +759,7 @@ export function App() {
         <div {...stylex.attrs(s.grid)}>
           <div {...stylex.attrs(s.panel)}>
             <FleetWebGPUStage
-              course={CARRICKFERGUS_COURSE}
+              course={course()}
               analysis={analysis()}
               sampleIndex={sampleIndex()}
               mode={mode()}
@@ -753,7 +827,7 @@ export function App() {
               </button>
             </div>
             <div {...stylex.attrs(s.row)}>
-              <For each={CARRICKFERGUS_COURSE.roundingSequence}>
+              <For each={course().roundingSequence}>
                 {(mk, idx) => (
                   <button
                     type="button"
@@ -761,7 +835,7 @@ export function App() {
                     {...stylex.attrs(s.btn, markSeqIdx() === idx() && s.btnActive)}
                     onClick={() => setMarkSeqIdx(idx())}
                   >
-                    {idx() === CARRICKFERGUS_COURSE.roundingSequence.length - 1
+                    {idx() === course().roundingSequence.length - 1
                       ? "Finish"
                       : `${mk}${idx() + 1}`}
                   </button>

@@ -92,8 +92,39 @@ function tackColor(tack: string, dropout: boolean): string {
   return "#38bdf8";
 }
 
-function toStage(xM: number, zM: number): { x: number; z: number } {
-  return { x: (xM - 120) * WORLD_SCALE, z: (zM - 560) * WORLD_SCALE };
+function courseBoundsEnu(course: SailingCourse): {
+  center: { x: number; z: number };
+  spanM: number;
+} {
+  const pts = [...course.startLine, ...course.marks].map((p) =>
+    projectWgs84ToEnu(p.lat, p.lon, course.origin.lat, course.origin.lon),
+  );
+  if (pts.length === 0) return { center: { x: 0, z: 0 }, spanM: 1200 };
+  let minX = Number.POSITIVE_INFINITY;
+  let maxX = Number.NEGATIVE_INFINITY;
+  let minZ = Number.POSITIVE_INFINITY;
+  let maxZ = Number.NEGATIVE_INFINITY;
+  for (const p of pts) {
+    if (p.x < minX) minX = p.x;
+    if (p.x > maxX) maxX = p.x;
+    if (p.z < minZ) minZ = p.z;
+    if (p.z > maxZ) maxZ = p.z;
+  }
+  return {
+    center: { x: (minX + maxX) * 0.5, z: (minZ + maxZ) * 0.5 },
+    spanM: Math.max(400, Math.hypot(maxX - minX, maxZ - minZ)),
+  };
+}
+
+function toStage(
+  xM: number,
+  zM: number,
+  center: { x: number; z: number },
+): { x: number; z: number } {
+  return {
+    x: (xM - center.x) * WORLD_SCALE,
+    z: (zM - center.z) * WORLD_SCALE,
+  };
 }
 
 export function FleetWebGPUStage(props: FleetWebGPUStageProps) {
@@ -178,6 +209,7 @@ export function FleetWebGPUStage(props: FleetWebGPUStageProps) {
         ctx.fillStyle = cur.isLight ? "#dbeafe" : "#061018";
         ctx.fillRect(0, 0, w, h);
 
+        const courseBounds = courseBoundsEnu(cur.course);
         const centerEnu =
           cur.mode === "protest" && cur.verdict
             ? (() => {
@@ -191,8 +223,9 @@ export function FleetWebGPUStage(props: FleetWebGPUStageProps) {
                   cur.course.origin.lon,
                 );
               })()
-            : { x: 150, z: 680 };
-        const scale = (Math.min(w, h) / (cur.mode === "protest" ? 120 : 1400)) * zoom;
+            : courseBounds.center;
+        const viewSpan = cur.mode === "protest" ? 120 : Math.max(1200, courseBounds.spanM * 1.4);
+        const scale = (Math.min(w, h) / viewSpan) * zoom;
         const proj = (xM: number, zM: number) => ({
           x: w * 0.5 + (xM - centerEnu.x) * scale,
           y: h * 0.5 + (zM - centerEnu.z) * scale,
@@ -326,7 +359,7 @@ export function FleetWebGPUStage(props: FleetWebGPUStageProps) {
           gridGroup.add(new Line(g2, lm));
         }
 
-        // Shoreline polygons (non-navigational OSM geometry)
+        // Shoreline polygons (non-navigational OSM geometry) & buoys rebuilt whenever props.course changes.
         const shoreGroup = new Group();
         scene.add(shoreGroup);
         const shoreMat = new MeshStandardMaterial({
@@ -334,29 +367,8 @@ export function FleetWebGPUStage(props: FleetWebGPUStageProps) {
           roughness: 0.9,
           metalness: 0.05,
         });
-        for (const poly of cur0.course.shorelinePolygons) {
-          const shape = new Shape();
-          poly.forEach((g, idx) => {
-            const e = projectWgs84ToEnu(
-              g.lat,
-              g.lon,
-              cur0.course.origin.lat,
-              cur0.course.origin.lon,
-            );
-            const p = toStage(e.x, e.z);
-            if (idx === 0) shape.moveTo(p.x, -p.z);
-            else shape.lineTo(p.x, -p.z);
-          });
-          shape.closePath();
-          const geo = new ExtrudeGeometry(shape, {
-            depth: 0.45,
-            bevelEnabled: false,
-          });
-          geo.rotateX(-Math.PI / 2);
-          shoreGroup.add(new Mesh(geo, shoreMat));
-        }
-
-        // Buoys and 3-boat-length mark-room zone rings
+        const marksGroup = new Group();
+        scene.add(marksGroup);
         const markGeo = new CylinderGeometry(0.18, 0.22, 0.65, 16);
         const markMat = new MeshStandardMaterial({
           color: "#f5a623",
@@ -370,22 +382,63 @@ export function FleetWebGPUStage(props: FleetWebGPUStageProps) {
           transparent: true,
           opacity: 0.55,
         });
-        const markPoints: { label: string; x: number; z: number }[] = [];
-        const zoneMeshes: ThreeMesh[] = [];
-        for (const m of cur0.course.marks) {
-          const e = projectWgs84ToEnu(m.lat, m.lon, cur0.course.origin.lat, cur0.course.origin.lon);
-          const p = toStage(e.x, e.z);
-          const buoy = new Mesh(markGeo, markMat);
-          buoy.position.set(p.x, 0.32, p.z);
-          scene.add(buoy);
-          const zRing = new Mesh(zoneGeo, zoneMat);
-          zRing.position.set(p.x, 0.03, p.z);
-          const initZoneR = 15.0 * WORLD_SCALE;
-          zRing.scale.set(initZoneR, 1, initZoneR);
-          scene.add(zRing);
-          zoneMeshes.push(zRing);
-          markPoints.push({ label: m.label, x: p.x, z: p.z });
-        }
+        let markPoints: { label: string; x: number; z: number }[] = [];
+        let zoneMeshes: ThreeMesh[] = [];
+        let builtCourse: SailingCourse | null = null;
+        let builtCenter = { x: 0, z: 0 };
+        let builtSpanM = 1200;
+
+        const disposeShoreGeos = () => {
+          for (const child of shoreGroup.children) {
+            const mesh = child as ThreeMesh;
+            mesh.geometry?.dispose();
+          }
+          shoreGroup.clear();
+        };
+
+        const rebuildCourseScene = (course: SailingCourse) => {
+          disposeShoreGeos();
+          marksGroup.clear();
+          markPoints = [];
+          zoneMeshes = [];
+          const bounds = courseBoundsEnu(course);
+          builtCenter = bounds.center;
+          builtSpanM = bounds.spanM;
+          builtCourse = course;
+
+          for (const poly of course.shorelinePolygons) {
+            const shape = new Shape();
+            poly.forEach((g, idx) => {
+              const e = projectWgs84ToEnu(g.lat, g.lon, course.origin.lat, course.origin.lon);
+              const p = toStage(e.x, e.z, builtCenter);
+              if (idx === 0) shape.moveTo(p.x, -p.z);
+              else shape.lineTo(p.x, -p.z);
+            });
+            shape.closePath();
+            const geo = new ExtrudeGeometry(shape, {
+              depth: 0.45,
+              bevelEnabled: false,
+            });
+            geo.rotateX(-Math.PI / 2);
+            shoreGroup.add(new Mesh(geo, shoreMat));
+          }
+
+          for (const m of course.marks) {
+            const e = projectWgs84ToEnu(m.lat, m.lon, course.origin.lat, course.origin.lon);
+            const p = toStage(e.x, e.z, builtCenter);
+            const buoy = new Mesh(markGeo, markMat);
+            buoy.position.set(p.x, 0.32, p.z);
+            marksGroup.add(buoy);
+            const zRing = new Mesh(zoneGeo, zoneMat);
+            zRing.position.set(p.x, 0.03, p.z);
+            const initZoneR = 15.0 * WORLD_SCALE;
+            zRing.scale.set(initZoneR, 1, initZoneR);
+            marksGroup.add(zRing);
+            zoneMeshes.push(zRing);
+            markPoints.push({ label: m.label, x: p.x, z: p.z });
+          }
+        };
+        rebuildCourseScene(cur0.course);
 
         // 60-boat hull chevron pool + GPS uncertainty rings + wake trails
         const hullShape = new Shape();
@@ -492,12 +545,23 @@ export function FleetWebGPUStage(props: FleetWebGPUStageProps) {
           }
           if (disposed) return;
           const cur = readLatest();
+          if (cur.course !== builtCourse) {
+            rebuildCourseScene(cur.course);
+          }
+          const baseDist = Math.max(36, builtSpanM * WORLD_SCALE * 1.45);
+          const desiredFar = Math.max(180, baseDist * 6);
+          if (camera.far !== desiredFar) {
+            camera.far = desiredFar;
+            camera.updateProjectionMatrix();
+          }
+          gridGroup.scale.setScalar(Math.max(1, builtSpanM / 1200));
+          const fogDensity = Math.min(0.011, 0.4 / Math.max(36, baseDist));
           scene.background = new Color(cur.isLight ? "#dbeafe" : "#061018");
-          scene.fog = new FogExp2(cur.isLight ? "#dbeafe" : "#061018", 0.011);
+          scene.fog = new FogExp2(cur.isLight ? "#dbeafe" : "#061018", fogDensity);
 
-          let lookX = 1.6;
-          let lookZ = 3.2;
-          let dist = (cur.mode === "bartv" ? 36 : 40) / zoom;
+          let lookX = 0;
+          let lookZ = 0;
+          let dist = (cur.mode === "bartv" ? baseDist * 0.9 : baseDist) / zoom;
           if (cur.mode === "protest" && cur.verdict) {
             const m =
               cur.course.marks.find((mk) => mk.id === cur.verdict?.markId) ?? cur.course.marks[0]!;
@@ -507,7 +571,7 @@ export function FleetWebGPUStage(props: FleetWebGPUStageProps) {
               cur.course.origin.lat,
               cur.course.origin.lon,
             );
-            const mp = toStage(me.x, me.z);
+            const mp = toStage(me.x, me.z, builtCenter);
             lookX = mp.x;
             lookZ = mp.z;
             dist = 7.5 / zoom;
@@ -544,7 +608,7 @@ export function FleetWebGPUStage(props: FleetWebGPUStageProps) {
             const arr = cur.analysis.boatSamplesById[id]!;
             const curIdx = Math.max(0, Math.min(arr.length - 1, cur.sampleIndex));
             const sample = arr[curIdx]!;
-            const pos = toStage(sample.x, sample.z);
+            const pos = toStage(sample.x, sample.z, builtCenter);
             const col = tackColor(sample.tack, sample.isDropout);
             rig.bodyMat.color.set(col);
             rig.bodyMat.emissive.set(col);
@@ -569,7 +633,7 @@ export function FleetWebGPUStage(props: FleetWebGPUStageProps) {
             for (let t = 0; t < TRAIL_STEPS; t += 1) {
               const ti = Math.max(0, curIdx - t * 4);
               const ts = arr[ti]!;
-              const tp = toStage(ts.x, ts.z);
+              const tp = toStage(ts.x, ts.z, builtCenter);
               rig.trailPos[t * 3] = tp.x;
               rig.trailPos[t * 3 + 1] = 0.06;
               rig.trailPos[t * 3 + 2] = tp.z;
@@ -665,6 +729,7 @@ export function FleetWebGPUStage(props: FleetWebGPUStageProps) {
 
         activeDestroy = () => {
           if (rafId !== 0) cancelAnimationFrame(rafId);
+          disposeShoreGeos();
           hullGeo.dispose();
           errRingGeo.dispose();
           markGeo.dispose();
