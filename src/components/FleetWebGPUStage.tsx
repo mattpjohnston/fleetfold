@@ -137,6 +137,25 @@ export function FleetWebGPUStage(props: FleetWebGPUStageProps) {
         : null;
     let reducedMotion = Boolean(reducedMotionQuery?.matches);
 
+    const refreshHudAfterFonts = () => {
+      if (typeof document === "undefined" || !("fonts" in document)) return;
+      const fonts = document.fonts;
+      if (!fonts) return;
+      const loads =
+        typeof fonts.load === "function"
+          ? Promise.allSettled([
+              fonts.load("500 11px 'Paper Mono'"),
+              fonts.load("600 11px 'Paper Mono'"),
+            ])
+          : Promise.resolve();
+      void loads
+        .then(() => fonts.ready)
+        .then(() => {
+          if (!disposed) activeRedraw?.();
+        })
+        .catch(() => {});
+    };
+
     const readLatest = () => ({
       course: props.course,
       analysis: props.analysis,
@@ -259,6 +278,7 @@ export function FleetWebGPUStage(props: FleetWebGPUStageProps) {
       activeRedraw = draw2D;
       redraw = draw2D;
       draw2D();
+      refreshHudAfterFonts();
       resizeObserver = new ResizeObserver(() => activeRedraw?.());
       resizeObserver.observe(hudCanvas);
     };
@@ -692,6 +712,7 @@ export function FleetWebGPUStage(props: FleetWebGPUStageProps) {
         redraw = activeRedraw;
         props.onCanvasReady?.(glCanvas, hudCanvas, renderNow);
         renderNow();
+        refreshHudAfterFonts();
 
         activeDestroy = () => {
           if (rafId !== 0) cancelAnimationFrame(rafId);

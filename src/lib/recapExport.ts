@@ -1,5 +1,29 @@
 import type { FleetRaceAnalysis } from "./sailingEngine";
 
+const RECAP_FONT_SPECS = [
+  "700 32px 'Geist'",
+  "500 18px 'Paper Mono'",
+  "700 24px 'Paper Mono'",
+  "600 22px 'Paper Mono'",
+  "500 13px 'Paper Mono'",
+] as const;
+
+async function ensureRecapFontsLoaded(): Promise<void> {
+  if (typeof document === "undefined" || !("fonts" in document)) return;
+  const fonts = document.fonts;
+  if (!fonts) return;
+  try {
+    if (typeof fonts.load === "function") {
+      await Promise.allSettled(RECAP_FONT_SPECS.map((spec) => fonts.load(spec)));
+    }
+    if (fonts.ready) {
+      await fonts.ready;
+    }
+  } catch {
+    // Allow fallback fonts if FontFace loading is unavailable in a test environment.
+  }
+}
+
 export interface RecapExportResult {
   blob: Blob;
   mimeType: string;
@@ -39,6 +63,8 @@ export async function exportVerticalRecap(opts: {
   out.height = 1280;
   const ctx = out.getContext("2d");
   if (!ctx) throw new Error("Could not acquire 2D recap canvas context.");
+
+  await ensureRecapFontsLoaded();
 
   const stream = out.captureStream(30);
   const recorder = new MediaRecorder(stream, {
@@ -116,7 +142,7 @@ export async function exportVerticalRecap(opts: {
       ctx.fillStyle = "#061018";
       ctx.fillRect(0, 0, out.width, out.height);
       ctx.fillStyle = "#eef5fa";
-      ctx.font = "700 32px 'Instrument Sans', system-ui, sans-serif";
+      ctx.font = "700 32px 'Geist', ui-sans-serif, system-ui, sans-serif";
       ctx.fillText("FleetFold 3D Recap", 36, 72);
       ctx.font = "500 18px 'Paper Mono', monospace";
       ctx.fillStyle = "#9db3c6";
