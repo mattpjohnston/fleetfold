@@ -1,25 +1,16 @@
 import type { HandicapEntry, SailingCourse } from "../lib/sailingEngine";
-import {
-  clipAndSanitizeTrack,
-  type RawTrackPoint,
-  type SanitizedTrack,
-} from "../lib/trackParsers";
+import { clipAndSanitizeTrack, type RawTrackPoint, type SanitizedTrack } from "../lib/trackParsers";
 
 const EARTH_RADIUS_M = 6_371_000;
 const DEG_TO_RAD = Math.PI / 180;
 const ORIGIN_LAT = 54.713;
 const ORIGIN_LON = -5.805;
 
-function enuToWgs84(
-  xEastM: number,
-  zSouthM: number,
-): { lat: number; lon: number } {
+function enuToWgs84(xEastM: number, zSouthM: number): { lat: number; lon: number } {
   const northM = -zSouthM;
   const lat = ORIGIN_LAT + (northM / EARTH_RADIUS_M) * (180 / Math.PI);
   const lon =
-    ORIGIN_LON +
-    (xEastM / (EARTH_RADIUS_M * Math.cos(ORIGIN_LAT * DEG_TO_RAD))) *
-      (180 / Math.PI);
+    ORIGIN_LON + (xEastM / (EARTH_RADIUS_M * Math.cos(ORIGIN_LAT * DEG_TO_RAD))) * (180 / Math.PI);
   return { lat, lon };
 }
 
@@ -121,8 +112,7 @@ function buildBoatTrack(
   const speedScale = 0.88 + ((boatIdx % 9) / 8) * 0.24;
   const effSpeed = baseSpeedMps * speedScale;
   const laneFrac =
-    (boatIdx % Math.max(2, Math.ceil(totalBoats / 3))) /
-    Math.max(2, Math.ceil(totalBoats / 3));
+    (boatIdx % Math.max(2, Math.ceil(totalBoats / 3))) / Math.max(2, Math.ceil(totalBoats / 3));
   const splitGroup = boatIdx % 2 === 0 ? 1 : -1;
 
   // Deterministic leg lengths matching waypoints
@@ -131,9 +121,7 @@ function buildBoatTrack(
   );
   // Upwind legs (0 and 3) tack back and forth at ~43° to TWD (18° right shift on leg 3!)
   const legMultipliers = [1.34, 1.0, 1.0, 1.34, 1.0];
-  const legDurations = legLengths.map(
-    (len, i) => (len * legMultipliers[i]!) / effSpeed,
-  );
+  const legDurations = legLengths.map((len, i) => (len * legMultipliers[i]!) / effSpeed);
   const cumLegS: number[] = [0];
   for (const d of legDurations) cumLegS.push(cumLegS[cumLegS.length - 1]! + d);
 
@@ -145,13 +133,9 @@ function buildBoatTrack(
     if (hasWatchDropout && s >= 780 && s <= 792) continue;
 
     let legIdx = 0;
-    while (legIdx < legDurations.length - 1 && s >= cumLegS[legIdx + 1]!)
-      legIdx += 1;
+    while (legIdx < legDurations.length - 1 && s >= cumLegS[legIdx + 1]!) legIdx += 1;
     const legStart = cumLegS[legIdx]!;
-    const legFrac = Math.max(
-      0,
-      Math.min(1, (s - legStart) / Math.max(1, legDurations[legIdx]!)),
-    );
+    const legFrac = Math.max(0, Math.min(1, (s - legStart) / Math.max(1, legDurations[legIdx]!)));
 
     const a = WAYPOINTS[legIdx]!;
     const b = WAYPOINTS[legIdx + 1]!;
@@ -164,10 +148,8 @@ function buildBoatTrack(
       const dx = b.x - a.x;
       const dz = b.z - a.z;
       const segLen = Math.hypot(dx, dz) || 1;
-      const ux =
-        (dx / segLen) * Math.cos(shiftRad) - (dz / segLen) * Math.sin(shiftRad);
-      const uz =
-        (dx / segLen) * Math.sin(shiftRad) + (dz / segLen) * Math.cos(shiftRad);
+      const ux = (dx / segLen) * Math.cos(shiftRad) - (dz / segLen) * Math.sin(shiftRad);
+      const uz = (dx / segLen) * Math.sin(shiftRad) + (dz / segLen) * Math.cos(shiftRad);
       const px = -uz;
       const pz = ux;
       const tackAmp = 140 + laneFrac * 180;
@@ -211,9 +193,7 @@ export interface SyntheticFleetFixture {
   incidentTimestampMs: number;
 }
 
-export function generateSyntheticFleet(
-  boatCount: 24 | 60 = 24,
-): SyntheticFleetFixture {
+export function generateSyntheticFleet(boatCount: 24 | 60 = 24): SyntheticFleetFixture {
   const handicaps: HandicapEntry[] = [];
   const tracks: SanitizedTrack[] = [];
   const bounds = {
@@ -243,11 +223,7 @@ export function generateSyntheticFleet(
         hullLengthM: cls.len,
       });
       tracks.push(
-        clipAndSanitizeTrack(
-          buildBoatTrack(i, boatId, cls.speed, boatCount),
-          bounds,
-          boatId,
-        ),
+        clipAndSanitizeTrack(buildBoatTrack(i, boatId, cls.speed, boatCount), bounds, boatId),
       );
     } else {
       const cls = CRUISER_CLASSES[i % CRUISER_CLASSES.length]!;
@@ -260,11 +236,7 @@ export function generateSyntheticFleet(
         hullLengthM: cls.len,
       });
       tracks.push(
-        clipAndSanitizeTrack(
-          buildBoatTrack(i, boatId, cls.speed, boatCount),
-          bounds,
-          boatId,
-        ),
+        clipAndSanitizeTrack(buildBoatTrack(i, boatId, cls.speed, boatCount), bounds, boatId),
       );
     }
   }
