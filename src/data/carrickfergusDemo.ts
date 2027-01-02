@@ -1,5 +1,9 @@
-import type { HandicapEntry, SailingCourse } from "../lib/sailingEngine";
-import { clipAndSanitizeTrack, type RawTrackPoint, type SanitizedTrack } from "../lib/trackParsers";
+import type { HandicapEntry, SailingCourse } from "../lib/sailingEngine.ts";
+import {
+  clipAndSanitizeTrack,
+  type RawTrackPoint,
+  type SanitizedTrack,
+} from "../lib/trackParsers.ts";
 
 const EARTH_RADIUS_M = 6_371_000;
 const DEG_TO_RAD = Math.PI / 180;

@@ -1,5 +1,11 @@
 import { describe, expect, it } from "vitest";
-import { clipAndSanitizeTrack, parseFitTrack, parseGpxTrack } from "./trackParsers";
+import {
+  clipAndSanitizeTrack,
+  parseCsvTrack,
+  parseFitTrack,
+  parseGpxTrack,
+  parseUtcTimestampMs,
+} from "./trackParsers";
 
 function buildSyntheticFitBuffer(): ArrayBuffer {
   // 14-byte header + 1 definition (local 0, global 20, fields: ts(253), lat(0), lon(1), hr(3), acc(31)) + 1 data record
@@ -156,5 +162,47 @@ describe("GPX/FIT parsing and privacy clipping", () => {
     const pts = parseFitTrack(buildCompressedTimestampFitBuffer("none"), "IRL 1720");
     expect(pts).toHaveLength(1);
     expect(pts[0]!.timestampMs).toBe(Date.UTC(1989, 11, 31) + 0x40000041 * 1000);
+  });
+
+  it("parses CSV tracks with ISO/epoch timestamps, knots conversion, and strips biometric columns", () => {
+    const csv = [
+      '"boat_id","timestamp","lat","lon","sog_kt","accuracy_m","heart_rate","power"',
+      '"GBR 10","2026-07-08T18:00:00Z","54.710","-5.805","6.0","4.2","168","220"',
+      '"IRL 20","1783533605","54.711","-5.804","5.0","3.8","155","190"',
+    ].join("\n");
+    const pts = parseCsvTrack(csv, "DEFAULT");
+    expect(pts).toHaveLength(2);
+    expect(pts[0]!.boatId).toBe("GBR 10");
+    expect(pts[0]!.sogMps).toBeCloseTo(6.0 * 0.514444, 3);
+    expect(pts[0]!.reportedAccuracyM).toBe(4.2);
+    expect(Object.keys(pts[0]!)).not.toContain("heart_rate");
+    expect(Object.keys(pts[0]!)).not.toContain("power");
+    expect(pts[1]!.boatId).toBe("IRL 20");
+    expect(pts[1]!.timestampMs).toBe(1_783_533_605_000);
+  });
+
+  it("parses naive ISO/SQL CSV timestamps deterministically as UTC regardless of host TZ", () => {
+    const expectedMs = Date.UTC(2026, 6, 8, 18, 0, 0);
+    expect(parseUtcTimestampMs("2026-07-08 18:00:00")).toBe(expectedMs);
+    expect(parseUtcTimestampMs("2026-07-08T18:00:00")).toBe(expectedMs);
+    expect(parseUtcTimestampMs("2026-07-08 18:00:00 UTC")).toBe(expectedMs);
+    expect(parseUtcTimestampMs("2026-07-08T18:00:00+00")).toBe(expectedMs);
+    expect(parseUtcTimestampMs("2026-07-08 18:00:00-00")).toBe(expectedMs);
+    expect(parseUtcTimestampMs("2026-07-08T19:00:00+01")).toBe(expectedMs);
+    expect(parseUtcTimestampMs("2026-07-08T19:00:00 +01:00")).toBe(expectedMs);
+    expect(parseUtcTimestampMs("2026-07-08T19:00:00+01:00")).toBe(expectedMs);
+    expect(Number.isNaN(parseUtcTimestampMs("2026-02-30 18:00:00"))).toBe(true);
+    expect(Number.isNaN(parseUtcTimestampMs("07-08-2026"))).toBe(true);
+    expect(Number.isNaN(parseUtcTimestampMs("Jul 8 2026 18:00:00"))).toBe(true);
+
+    const csv = [
+      "timestamp_utc,lat,lon",
+      "2026-07-08 18:00:00,54.710,-5.805",
+      "2026-07-08 18:00:05.250,54.711,-5.804",
+    ].join("\n");
+    const pts = parseCsvTrack(csv, "UTC_TEST");
+    expect(pts).toHaveLength(2);
+    expect(pts[0]!.timestampMs).toBe(expectedMs);
+    expect(pts[1]!.timestampMs).toBe(Date.UTC(2026, 6, 8, 18, 0, 5, 250));
   });
 });

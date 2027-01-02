@@ -3,14 +3,19 @@
   "private": true,
   "type": "module",
   "version": "0.1.0",
+  "bin": {
+    "fleetfold": "./bin/fleetfold.ts"
+  },
   "scripts": {
     "dev": "vite dev",
     "build": "vite build",
     "preview": "vite preview",
+    "analyze": "node ./bin/fleetfold.ts analyze",
+    "fleetfold": "node ./bin/fleetfold.ts",
     "typecheck": "tsc --noEmit",
-    "lint": "oxlint src",
-    "format": "oxfmt --write src",
-    "format:check": "oxfmt --check src",
+    "lint": "oxlint src bin",
+    "format": "oxfmt --write src bin",
+    "format:check": "oxfmt --check src bin",
     "knip": "knip --exclude types",
     "test": "vitest run"
   },

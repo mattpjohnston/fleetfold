@@ -1,4 +1,5 @@
-import type { RawTrackPoint, SanitizedTrack } from "./trackParsers";
+import { parseCsvRows } from "./csv.ts";
+import type { RawTrackPoint, SanitizedTrack } from "./trackParsers.ts";
 
 export interface GeoPoint {
   lat: number;
@@ -165,72 +166,6 @@ export function correctedTimeS(elapsedS: number, scheme: "py" | "tcc", rating: n
 }
 
 /**
- * Parses RFC 4180 CSV text into trimmed rows, handling UTF-8 BOM, quoted fields,
- * embedded commas/newlines inside quotes, and doubled double-quote escapes (`""`).
- */
-function parseCsvRows(csvText: string): string[][] {
-  const input = csvText.startsWith("\uFEFF") ? csvText.slice(1) : csvText;
-  const rows: string[][] = [];
-  let row: string[] = [];
-  let field = "";
-  let inQuotes = false;
-  let fieldStarted = false;
-
-  for (let i = 0; i < input.length; i += 1) {
-    const ch = input[i]!;
-    if (inQuotes) {
-      if (ch === '"') {
-        if (input[i + 1] === '"') {
-          field += '"';
-          i += 1;
-        } else {
-          inQuotes = false;
-        }
-      } else {
-        field += ch;
-      }
-      continue;
-    }
-
-    if (!fieldStarted && ch === '"') {
-      inQuotes = true;
-      fieldStarted = true;
-      continue;
-    }
-    if (ch === ",") {
-      row.push(field.trim());
-      field = "";
-      fieldStarted = false;
-      continue;
-    }
-    if (ch === "\r" || ch === "\n") {
-      if (ch === "\r" && input[i + 1] === "\n") i += 1;
-      row.push(field.trim());
-      if (row.some((cell) => cell.length > 0)) {
-        rows.push(row);
-      }
-      row = [];
-      field = "";
-      fieldStarted = false;
-      continue;
-    }
-    if (!fieldStarted && (ch === " " || ch === "\t")) {
-      continue;
-    }
-    field += ch;
-    fieldStarted = true;
-  }
-
-  if (fieldStarted || row.length > 0) {
-    row.push(field.trim());
-    if (row.some((cell) => cell.length > 0)) {
-      rows.push(row);
-    }
-  }
-  return rows;
-}
-
-/**
  * Strictly validates an optional UTC race gun time (`HH:MM` or `HH:MM:SS`, 00:00:00-23:59:59).
  * Never lets Date.UTC silently roll impossible values (such as 18:60:00) into another hour.
  */
@@ -368,17 +303,26 @@ export function computeCourseWaterGeofence(course: SailingCourse): {
   }
   const latPad = 0.008;
   const lonPad = 0.012;
-  // Cap northern edge strictly south of the modelled shoreline so ashore town fixes are dropped.
-  let shoreMinLat = Number.POSITIVE_INFINITY;
+  let boxMinLat = minLat - latPad;
+  let boxMaxLat = maxLat + latPad;
+  // Trim ashore edge only when an entire shoreline polygon lies strictly north or strictly south of the course.
   for (const poly of course.shorelinePolygons) {
+    if (poly.length === 0) continue;
+    let polyMinLat = Number.POSITIVE_INFINITY;
+    let polyMaxLat = Number.NEGATIVE_INFINITY;
     for (const p of poly) {
-      if (p.lat < shoreMinLat) shoreMinLat = p.lat;
+      if (p.lat < polyMinLat) polyMinLat = p.lat;
+      if (p.lat > polyMaxLat) polyMaxLat = p.lat;
+    }
+    if (polyMinLat > maxLat + 0.0005) {
+      boxMaxLat = Math.min(boxMaxLat, polyMinLat - 0.0005);
+    } else if (polyMaxLat < minLat - 0.0005) {
+      boxMinLat = Math.max(boxMinLat, polyMaxLat + 0.0005);
     }
   }
-  const waterNorthCap = Number.isFinite(shoreMinLat) ? shoreMinLat - 0.0005 : maxLat + latPad;
   return {
-    minLat: minLat - latPad,
-    maxLat: Math.min(maxLat + latPad, waterNorthCap),
+    minLat: boxMinLat,
+    maxLat: boxMaxLat,
     minLon: minLon - lonPad,
     maxLon: maxLon + lonPad,
   };

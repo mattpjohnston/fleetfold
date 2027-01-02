@@ -207,4 +207,66 @@ describe("FleetFold App", () => {
     await vi.advanceTimersByTimeAsync(250);
     expect(scrubber.value).toBe("3");
   });
+
+  it("imports a custom club course JSON and accepts tracks from that harbour", async () => {
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    cleanups.push(render(() => <App />, container));
+    await flush();
+
+    const customCourseJson = JSON.stringify({
+      name: "Strangford Regatta",
+      marks: [
+        { id: "N1", label: "North Mark", lat: 54.48, lon: -5.62 },
+        { id: "S1", label: "South Mark", lat: 54.47, lon: -5.625 },
+      ],
+      roundingSequence: ["N1", "S1"],
+    });
+    const courseInput = container.querySelector<HTMLInputElement>("#course-upload")!;
+    uploadFiles(courseInput, [
+      new File([customCourseJson], "strangford.json", { type: "application/json" }),
+    ]);
+    await flush();
+
+    expect(container.textContent).toContain("Strangford Regatta");
+    expect(container.textContent).toContain("Loaded custom course");
+
+    const trackCsv = [
+      "timestamp,lat,lon,sog_mps",
+      "2026-07-08T18:00:00Z,54.471,-5.624,3.0",
+      "2026-07-08T18:01:00Z,54.480,-5.620,3.0",
+      "2026-07-08T18:02:00Z,54.470,-5.625,3.0",
+    ].join("\n");
+    uploadFiles(container.querySelector<HTMLInputElement>("#track-upload")!, [
+      new File([trackCsv], "strangford_boat.csv", { type: "text/csv" }),
+    ]);
+    await flush();
+    await flush();
+
+    expect(container.textContent).toContain("Imported 1 track(s)");
+    expect(container.textContent).toContain("STRANGFORD_BOAT");
+
+    container.querySelector<HTMLButtonElement>("#mode-protest")?.click();
+    await flush();
+    expect(container.querySelector("#protest-mark")?.textContent).toContain("N1 · North Mark");
+
+    // Importing another custom course clears previously uploaded user tracks instead of keeping old-harbour fixes.
+    container.querySelector<HTMLButtonElement>("#mode-replay")?.click();
+    await flush();
+    const sydneyJson = JSON.stringify({
+      name: "Sydney Harbour",
+      marks: [
+        { id: "SYD1", label: "Shark Island", lat: -33.859, lon: 151.258 },
+        { id: "SYD2", label: "Bradley Head", lat: -33.853, lon: 151.246 },
+      ],
+    });
+    uploadFiles(container.querySelector<HTMLInputElement>("#course-upload")!, [
+      new File([sydneyJson], "sydney.json", { type: "application/json" }),
+    ]);
+    await flush();
+
+    expect(container.textContent).toContain("Sydney Harbour");
+    expect(container.textContent).toContain("Cleared previous tracks");
+    expect(container.textContent).not.toContain("STRANGFORD_BOAT");
+  });
 });

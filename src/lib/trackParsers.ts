@@ -1,3 +1,5 @@
+import { parseCsvRows } from "./csv.ts";
+
 export interface RawTrackPoint {
   boatId: string;
   timestampMs: number;
@@ -46,6 +48,49 @@ const SEMICIRCLE_TO_DEG = 180 / 2 ** 31;
 const MIN_CONSUMER_GPS_ERROR_M = 3.5;
 const MAX_CONTIGUOUS_GAP_MS = 5_000;
 const WINDOW_PAD_MS = 600_000; // 10 minutes before start / after finish
+const KNOTS_TO_MPS = 0.514444;
+
+/**
+ * Parses timestamps deterministically as UTC regardless of host TZ.
+ * Accepts epoch seconds/ms, naive ISO/SQL strings (`YYYY-MM-DD HH:MM:SS` -> UTC),
+ * trailing `Z`/`UTC`/`GMT`, and explicit numeric offsets (`±HH`, `±HHMM`, `±HH:MM`).
+ * Never delegates to local-timezone `Date.parse`.
+ */
+export function parseUtcTimestampMs(raw: string): number {
+  const trimmed = raw.trim();
+  if (!trimmed) return Number.NaN;
+  if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
+    const num = Number.parseFloat(trimmed);
+    if (!Number.isFinite(num)) return Number.NaN;
+    return num >= 1e11 ? Math.round(num) : Math.round(num * 1000);
+  }
+  const iso =
+    /^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.(\d+))?)?(?:\s*(?:Z|UTC|GMT|([+-])(\d{2})(?::?(\d{2}))?))?$/i.exec(
+      trimmed,
+    );
+  if (!iso) return Number.NaN;
+  const y = Number.parseInt(iso[1]!, 10);
+  const mo = Number.parseInt(iso[2]!, 10);
+  const d = Number.parseInt(iso[3]!, 10);
+  const hh = Number.parseInt(iso[4]!, 10);
+  const mm = Number.parseInt(iso[5]!, 10);
+  const ss = iso[6] ? Number.parseInt(iso[6], 10) : 0;
+  const ms = iso[7] ? Number.parseInt(iso[7].slice(0, 3).padEnd(3, "0"), 10) : 0;
+  if (mo < 1 || mo > 12 || d < 1 || d > 31 || hh > 23 || mm > 59 || ss > 59) {
+    return Number.NaN;
+  }
+  const baseUtc = Date.UTC(y, mo - 1, d, hh, mm, ss, ms);
+  const check = new Date(baseUtc);
+  if (check.getUTCFullYear() !== y || check.getUTCMonth() !== mo - 1 || check.getUTCDate() !== d) {
+    return Number.NaN;
+  }
+  if (!iso[8]) return baseUtc;
+  const sign = iso[8] === "-" ? -1 : 1;
+  const offH = Number.parseInt(iso[9]!, 10);
+  const offM = iso[10] ? Number.parseInt(iso[10], 10) : 0;
+  if (offH > 23 || offM > 59) return Number.NaN;
+  return baseUtc - sign * (offH * 60 + offM) * 60_000;
+}
 
 function parseTagContent(block: string, tag: string): string | null {
   const rx = new RegExp(`<${tag}[^>]*>([^<]+)</${tag}>`, "i");
@@ -78,7 +123,7 @@ export function parseGpxTrack(xmlText: string, boatId: string): RawTrackPoint[] 
     }
     const timeRaw = parseTagContent(body, "time");
     if (!timeRaw) continue;
-    const tsMs = Date.parse(timeRaw);
+    const tsMs = parseUtcTimestampMs(timeRaw);
     if (!Number.isFinite(tsMs)) continue;
 
     const hdopRaw = parseTagContent(body, "hdop");
@@ -277,6 +322,69 @@ export function parseFitTrack(buffer: ArrayBuffer, boatId: string): RawTrackPoin
         }
       }
     }
+  }
+  out.sort((a, b) => a.timestampMs - b.timestampMs);
+  return out;
+}
+
+/**
+ * Parses CSV track logs with allowlisted positional/timing columns only (biometrics excluded).
+ * Supports single-boat CSVs or multi-boat CSVs containing a `boat_id`/`sail` column.
+ */
+export function parseCsvTrack(csvText: string, defaultBoatId: string): RawTrackPoint[] {
+  const rows = parseCsvRows(csvText);
+  if (rows.length < 2) return [];
+  const headers = rows[0]!.map((h) => h.trim().toLowerCase());
+  const idxOf = (names: string[]) => headers.findIndex((h) => names.includes(h));
+  const tsCol = idxOf(["timestamp", "time", "timestamp_utc", "utc", "iso_time", "timestamp_ms"]);
+  const latCol = idxOf(["lat", "latitude"]);
+  const lonCol = idxOf(["lon", "lng", "longitude"]);
+  if (tsCol < 0 || latCol < 0 || lonCol < 0) return [];
+
+  const boatCol = idxOf(["boat_id", "sail", "sailno", "sail_no"]);
+  const sogMpsCol = idxOf(["sog_mps", "speed_mps", "sog", "speed"]);
+  const sogKtCol = idxOf(["sog_kt", "sog_kts", "knots"]);
+  const cogCol = idxOf(["cog", "cog_deg", "course", "heading"]);
+  const accCol = idxOf(["accuracy", "accuracy_m", "hacc", "gps_accuracy"]);
+  const hdopCol = idxOf(["hdop"]);
+
+  const out: RawTrackPoint[] = [];
+  for (let i = 1; i < rows.length; i += 1) {
+    const cols = rows[i]!;
+    const tsMs = parseUtcTimestampMs(cols[tsCol] ?? "");
+    const lat = Number.parseFloat(cols[latCol] ?? "");
+    const lon = Number.parseFloat(cols[lonCol] ?? "");
+    if (
+      !Number.isFinite(tsMs) ||
+      !Number.isFinite(lat) ||
+      !Number.isFinite(lon) ||
+      Math.abs(lat) > 90 ||
+      Math.abs(lon) > 180
+    ) {
+      continue;
+    }
+    const boatId = (boatCol >= 0 ? cols[boatCol] : "") || defaultBoatId;
+    const rawMps = sogMpsCol >= 0 ? Number.parseFloat(cols[sogMpsCol] ?? "") : NaN;
+    const rawKt = sogKtCol >= 0 ? Number.parseFloat(cols[sogKtCol] ?? "") : NaN;
+    const sogMps =
+      Number.isFinite(rawMps) && rawMps >= 0
+        ? rawMps
+        : Number.isFinite(rawKt) && rawKt >= 0
+          ? rawKt * KNOTS_TO_MPS
+          : null;
+    const rawCog = cogCol >= 0 ? Number.parseFloat(cols[cogCol] ?? "") : NaN;
+    const rawAcc = accCol >= 0 ? Number.parseFloat(cols[accCol] ?? "") : NaN;
+    const rawHdop = hdopCol >= 0 ? Number.parseFloat(cols[hdopCol] ?? "") : NaN;
+    out.push({
+      boatId,
+      timestampMs: tsMs,
+      lat,
+      lon,
+      sogMps,
+      cogDeg: Number.isFinite(rawCog) ? ((rawCog % 360) + 360) % 360 : null,
+      reportedAccuracyM: Number.isFinite(rawAcc) && rawAcc >= 0 ? rawAcc : null,
+      hdop: Number.isFinite(rawHdop) && rawHdop > 0 ? rawHdop : null,
+    });
   }
   out.sort((a, b) => a.timestampMs - b.timestampMs);
   return out;

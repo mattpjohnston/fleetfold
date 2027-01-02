@@ -855,4 +855,48 @@ describe("Sailing engine: ENU, handicaps, wind shifts, protest room, 60-boat fle
       expect(parseGunUtcOverride(bad, baseMs).kind).toBe("invalid");
     }
   });
+
+  it("computes non-inverted water geofences for southern and wraparound custom shorelines", () => {
+    const southShoreCourse = {
+      name: "Southern Shore Harbour",
+      origin: { lat: 54.485, lon: -5.62 },
+      startLine: [
+        { lat: 54.481, lon: -5.622 },
+        { lat: 54.481, lon: -5.618 },
+      ] as const,
+      marks: [
+        { id: "W", label: "North", lat: 54.49, lon: -5.62, roundingSide: "port" as const },
+        { id: "L", label: "South", lat: 54.482, lon: -5.62, roundingSide: "port" as const },
+      ],
+      roundingSequence: ["W", "L"],
+      shorelinePolygons: [
+        [
+          { lat: 54.47, lon: -5.64 },
+          { lat: 54.47, lon: -5.6 },
+          { lat: 54.46, lon: -5.6 },
+          { lat: 54.46, lon: -5.64 },
+        ],
+      ],
+      chartAttribution: "Custom · NOT FOR NAVIGATION",
+    };
+    const southBox = computeCourseWaterGeofence(southShoreCourse);
+    expect(southBox.minLat).toBeLessThan(54.481);
+    expect(southBox.maxLat).toBeGreaterThan(54.49);
+    expect(southBox.minLat).toBeGreaterThan(54.47);
+
+    const lakeCourse = {
+      ...southShoreCourse,
+      shorelinePolygons: [
+        [
+          { lat: 54.46, lon: -5.64 },
+          { lat: 54.51, lon: -5.64 },
+          { lat: 54.51, lon: -5.6 },
+          { lat: 54.46, lon: -5.6 },
+        ],
+      ],
+    };
+    const lakeBox = computeCourseWaterGeofence(lakeCourse);
+    expect(lakeBox.minLat).toBeLessThan(54.481);
+    expect(lakeBox.maxLat).toBeGreaterThan(54.49);
+  });
 });
