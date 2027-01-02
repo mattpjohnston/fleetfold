@@ -1,17 +1,7 @@
 @font-face {
-  font-family: "Instrument Sans";
-  src: url("/fonts/instrument-sans/instrument-sans-latin-ext-wght-normal.woff2")
-    format("woff2");
-  font-weight: 400 700;
-  font-style: normal;
-  font-display: swap;
-}
-
-@font-face {
-  font-family: "Instrument Sans";
-  src: url("/fonts/instrument-sans/instrument-sans-latin-wght-normal.woff2")
-    format("woff2");
-  font-weight: 400 700;
+  font-family: "Geist";
+  src: url("/fonts/geist/Geist[wght].woff2") format("woff2");
+  font-weight: 100 900;
   font-style: normal;
   font-display: swap;
 }
@@ -20,6 +10,14 @@
   font-family: "Paper Mono";
   src: url("/fonts/paper-mono/PaperMono-Regular.woff2") format("woff2");
   font-weight: 400;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "Paper Mono";
+  src: url("/fonts/paper-mono/PaperMono-Medium.woff2") format("woff2");
+  font-weight: 500;
   font-style: normal;
   font-display: swap;
 }
@@ -42,7 +40,7 @@
 
 :root {
   color-scheme: dark light;
-  --font-sans: "Instrument Sans", ui-sans-serif, system-ui, sans-serif;
+  --font-sans: "Geist", ui-sans-serif, system-ui, sans-serif;
   --font-mono: "Paper Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
   font-family: var(--font-sans);
 }
