@@ -155,7 +155,8 @@ function readFitScalar(
 }
 
 /**
- * Clean-room Garmin/Apple Watch FIT binary parser reading only global message 20 (`record`).
+ * Clean-room Garmin/Apple Watch FIT binary parser. Only message 20 (`record`) emits points.
+ * A timestamp on any message can serve as the reference for a compressed timestamp.
  * Extracts timestamp (253), lat (0), lon (1), speed (6/73), and gps_accuracy (31).
  * Explicitly skips heart rate (3), cadence (4), power (7), calories, and all other biometric fields.
  */
@@ -184,18 +185,18 @@ export function parseFitTrack(
   let pos = headerSize;
 
   const defs = new Map<number, FitMsgDef>();
+  let lastTimestampSec: number | null = null;
   const out: RawTrackPoint[] = [];
 
   while (pos < dataEnd) {
     const recordHeader = view.getUint8(pos);
     pos += 1;
-    // Skip compressed timestamp header edge case gracefully if unsupported
-    if ((recordHeader & 0x80) !== 0) {
-      break;
-    }
-    const isDefinition = (recordHeader & 0x40) !== 0;
+    const compressed = (recordHeader & 0x80) !== 0;
+    const isDefinition = !compressed && (recordHeader & 0x40) !== 0;
     const hasDevData = (recordHeader & 0x20) !== 0;
-    const localMsgType = recordHeader & 0x0f;
+    const localMsgType = compressed
+      ? (recordHeader >> 5) & 3
+      : recordHeader & 0x0f;
 
     if (isDefinition) {
       if (pos + 5 > dataEnd) break;
@@ -229,6 +230,11 @@ export function parseFitTrack(
       const def = defs.get(localMsgType);
       if (!def) break;
       let tsSec: number | null = null;
+      if (compressed && lastTimestampSec !== null) {
+        // The low five bits of the timestamp wrap every 32 seconds.
+        const offset = recordHeader & 0x1f;
+        tsSec = lastTimestampSec + ((offset - lastTimestampSec) & 0x1f);
+      }
       let latRaw: number | null = null;
       let lonRaw: number | null = null;
       let speedMmps: number | null = null;
@@ -240,17 +246,18 @@ export function parseFitTrack(
           pos = dataEnd;
           break;
         }
-        if (def.globalMsgNum === 20) {
-          // Only read allowlisted positional/timing/accuracy fields; skip HR(3), cadence(4), power(7), etc.
-          if (fd.fieldNum === 253) {
-            tsSec = readFitScalar(
-              view,
-              pos,
-              fd.size,
-              fd.baseType,
-              def.littleEndian,
-            );
-          } else if (fd.fieldNum === 0) {
+        // A full timestamp on any message can anchor later compressed records.
+        if (fd.fieldNum === 253 && fd.size === 4) {
+          tsSec = readFitScalar(
+            view,
+            pos,
+            fd.size,
+            fd.baseType,
+            def.littleEndian,
+          );
+        } else if (def.globalMsgNum === 20) {
+          // Only read allowlisted positional/accuracy fields; skip HR(3), cadence(4), power(7), etc.
+          if (fd.fieldNum === 0) {
             latRaw = readFitScalar(
               view,
               pos,
@@ -295,6 +302,7 @@ export function parseFitTrack(
         pos += fd.size;
       }
       pos += def.devBytes;
+      if (tsSec !== null) lastTimestampSec = tsSec;
 
       if (
         def.globalMsgNum === 20 &&
