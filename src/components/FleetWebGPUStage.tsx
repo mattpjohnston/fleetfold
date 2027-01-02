@@ -1,10 +1,6 @@
 import * as stylex from "@stylexjs/stylex";
 import { createEffect, createSignal, onSettled } from "solid-js";
-import type {
-  FleetRaceAnalysis,
-  MarkRoomVerdict,
-  SailingCourse,
-} from "../lib/sailingEngine";
+import type { FleetRaceAnalysis, MarkRoomVerdict, SailingCourse } from "../lib/sailingEngine";
 import { projectWgs84ToEnu } from "../lib/sailingEngine";
 import type {
   Group as ThreeGroup,
@@ -23,11 +19,6 @@ export interface FleetWebGPUStageProps {
   isLightTheme: boolean;
   showGpsRings: boolean;
   verdict: MarkRoomVerdict | null;
-  onCanvasReady?: (
-    glCanvas: HTMLCanvasElement | null,
-    hudCanvas: HTMLCanvasElement | null,
-    renderFrameNow?: (() => void) | null,
-  ) => void;
 }
 
 const WORLD_SCALE = 0.022;
@@ -122,7 +113,6 @@ export function FleetWebGPUStage(props: FleetWebGPUStageProps) {
     const glCanvas = glCanvasRef;
     const hudCanvas = hudCanvasRef;
     if (!glCanvas || !hudCanvas) return;
-    props.onCanvasReady?.(glCanvas, hudCanvas);
 
     let disposed = false;
     let rafId = 0;
@@ -202,8 +192,7 @@ export function FleetWebGPUStage(props: FleetWebGPUStageProps) {
                 );
               })()
             : { x: 150, z: 680 };
-        const scale =
-          (Math.min(w, h) / (cur.mode === "protest" ? 120 : 1400)) * zoom;
+        const scale = (Math.min(w, h) / (cur.mode === "protest" ? 120 : 1400)) * zoom;
         const proj = (xM: number, zM: number) => ({
           x: w * 0.5 + (xM - centerEnu.x) * scale,
           y: h * 0.5 + (zM - centerEnu.z) * scale,
@@ -214,12 +203,7 @@ export function FleetWebGPUStage(props: FleetWebGPUStageProps) {
         for (const poly of cur.course.shorelinePolygons) {
           ctx.beginPath();
           poly.forEach((g, idx) => {
-            const e = projectWgs84ToEnu(
-              g.lat,
-              g.lon,
-              cur.course.origin.lat,
-              cur.course.origin.lon,
-            );
+            const e = projectWgs84ToEnu(g.lat, g.lon, cur.course.origin.lat, cur.course.origin.lon);
             const q = proj(e.x, e.z);
             if (idx === 0) ctx.moveTo(q.x, q.y);
             else ctx.lineTo(q.x, q.y);
@@ -230,12 +214,7 @@ export function FleetWebGPUStage(props: FleetWebGPUStageProps) {
 
         // Marks
         for (const m of cur.course.marks) {
-          const e = projectWgs84ToEnu(
-            m.lat,
-            m.lon,
-            cur.course.origin.lat,
-            cur.course.origin.lon,
-          );
+          const e = projectWgs84ToEnu(m.lat, m.lon, cur.course.origin.lat, cur.course.origin.lon);
           const q = proj(e.x, e.z);
           ctx.beginPath();
           ctx.arc(q.x, q.y, 5, 0, Math.PI * 2);
@@ -244,23 +223,14 @@ export function FleetWebGPUStage(props: FleetWebGPUStageProps) {
         }
 
         // Boats
-        const boatIds = Object.keys(cur.analysis.boatSamplesById).slice(
-          0,
-          MAX_BOATS,
-        );
+        const boatIds = Object.keys(cur.analysis.boatSamplesById).slice(0, MAX_BOATS);
         for (const id of boatIds) {
           const sample = cur.analysis.boatSamplesById[id]?.[cur.sampleIndex];
           if (!sample) continue;
           const q = proj(sample.x, sample.z);
           if (cur.showGpsRings) {
             ctx.beginPath();
-            ctx.arc(
-              q.x,
-              q.y,
-              Math.max(4, sample.gpsErrorM * scale),
-              0,
-              Math.PI * 2,
-            );
+            ctx.arc(q.x, q.y, Math.max(4, sample.gpsErrorM * scale), 0, Math.PI * 2);
             ctx.strokeStyle = "rgba(56, 189, 248, 0.55)";
             ctx.lineWidth = 1.2;
             ctx.stroke();
@@ -403,12 +373,7 @@ export function FleetWebGPUStage(props: FleetWebGPUStageProps) {
         const markPoints: { label: string; x: number; z: number }[] = [];
         const zoneMeshes: ThreeMesh[] = [];
         for (const m of cur0.course.marks) {
-          const e = projectWgs84ToEnu(
-            m.lat,
-            m.lon,
-            cur0.course.origin.lat,
-            cur0.course.origin.lon,
-          );
+          const e = projectWgs84ToEnu(m.lat, m.lon, cur0.course.origin.lat, cur0.course.origin.lon);
           const p = toStage(e.x, e.z);
           const buoy = new Mesh(markGeo, markMat);
           buoy.position.set(p.x, 0.32, p.z);
@@ -435,9 +400,7 @@ export function FleetWebGPUStage(props: FleetWebGPUStageProps) {
         });
         hullGeo.rotateX(Math.PI / 2);
         hullGeo.translate(0, 0.1, 0);
-        const errRingGeo = new RingGeometry(0.92, 1.0, 28).rotateX(
-          -Math.PI / 2,
-        );
+        const errRingGeo = new RingGeometry(0.92, 1.0, 28).rotateX(-Math.PI / 2);
 
         interface BoatRig {
           group: ThreeGroup;
@@ -497,9 +460,7 @@ export function FleetWebGPUStage(props: FleetWebGPUStageProps) {
         }
 
         const backend = renderer.backend as { isWebGPUBackend?: boolean };
-        setStageRenderer(
-          backend.isWebGPUBackend === true ? "webgpu" : "webgl2",
-        );
+        setStageRenderer(backend.isWebGPUBackend === true ? "webgpu" : "webgl2");
         setStageReady(true);
 
         let initialized = false;
@@ -539,8 +500,7 @@ export function FleetWebGPUStage(props: FleetWebGPUStageProps) {
           let dist = (cur.mode === "bartv" ? 36 : 40) / zoom;
           if (cur.mode === "protest" && cur.verdict) {
             const m =
-              cur.course.marks.find((mk) => mk.id === cur.verdict?.markId) ??
-              cur.course.marks[0]!;
+              cur.course.marks.find((mk) => mk.id === cur.verdict?.markId) ?? cur.course.marks[0]!;
             const me = projectWgs84ToEnu(
               m.lat,
               m.lon,
@@ -561,10 +521,7 @@ export function FleetWebGPUStage(props: FleetWebGPUStageProps) {
           camera.lookAt(lookX, 0.2, lookZ);
           camera.updateMatrixWorld();
 
-          const boatIds = Object.keys(cur.analysis.boatSamplesById).slice(
-            0,
-            MAX_BOATS,
-          );
+          const boatIds = Object.keys(cur.analysis.boatSamplesById).slice(0, MAX_BOATS);
           const labels: {
             x: number;
             y: number;
@@ -585,10 +542,7 @@ export function FleetWebGPUStage(props: FleetWebGPUStageProps) {
               continue;
             }
             const arr = cur.analysis.boatSamplesById[id]!;
-            const curIdx = Math.max(
-              0,
-              Math.min(arr.length - 1, cur.sampleIndex),
-            );
+            const curIdx = Math.max(0, Math.min(arr.length - 1, cur.sampleIndex));
             const sample = arr[curIdx]!;
             const pos = toStage(sample.x, sample.z);
             const col = tackColor(sample.tack, sample.isDropout);
@@ -596,8 +550,7 @@ export function FleetWebGPUStage(props: FleetWebGPUStageProps) {
             rig.bodyMat.emissive.set(col);
             rig.group.position.set(pos.x, 0.05, pos.z);
             // After rotateX(+pi/2), bow points +Z (South); PI - heading aligns 0° with North (-Z).
-            rig.group.rotation.y =
-              Math.PI - (sample.headingDeg * Math.PI) / 180;
+            rig.group.rotation.y = Math.PI - (sample.headingDeg * Math.PI) / 180;
             // Scale hulls to physical hullLengthM in Protest Room so 3.5-5m GPS rings stay clear.
             const hullLenM = cur.analysis.boatMetaById[id]?.hullLengthM ?? 5.0;
             rig.hullMesh.scale.setScalar(
@@ -627,8 +580,7 @@ export function FleetWebGPUStage(props: FleetWebGPUStageProps) {
 
             const isIncidentBoat =
               cur.mode === "protest" &&
-              (id === cur.verdict?.insideBoatId ||
-                id === cur.verdict?.outsideBoatId);
+              (id === cur.verdict?.insideBoatId || id === cur.verdict?.outsideBoatId);
             if (isIncidentBoat || i < (cur.mode === "bartv" ? 8 : 6)) {
               scratch.set(pos.x, 0.55, pos.z).project(camera);
               if (scratch.z < 1) {
@@ -682,9 +634,7 @@ export function FleetWebGPUStage(props: FleetWebGPUStageProps) {
                 continue;
               }
               placed.push({ x: rx, y: ry, w: tw, h: th });
-              ctx.fillStyle = cur.isLight
-                ? "rgba(255,255,255,0.9)"
-                : "rgba(6,16,24,0.88)";
+              ctx.fillStyle = cur.isLight ? "rgba(255,255,255,0.9)" : "rgba(6,16,24,0.88)";
               ctx.fillRect(rx, ry, tw, th);
               ctx.fillStyle = lbl.accent;
               ctx.fillRect(rx, ry, 3, th);
@@ -710,7 +660,6 @@ export function FleetWebGPUStage(props: FleetWebGPUStageProps) {
           if (rafId === 0) renderNow();
         };
         redraw = activeRedraw;
-        props.onCanvasReady?.(glCanvas, hudCanvas, renderNow);
         renderNow();
         refreshHudAfterFonts();
 
@@ -738,10 +687,7 @@ export function FleetWebGPUStage(props: FleetWebGPUStageProps) {
     const onMove = (ev: PointerEvent) => {
       if (!dragging || !lastPtr) return;
       yaw += (ev.clientX - lastPtr.x) * 0.008;
-      pitch = Math.max(
-        0.28,
-        Math.min(1.48, pitch + (ev.clientY - lastPtr.y) * 0.007),
-      );
+      pitch = Math.max(0.28, Math.min(1.48, pitch + (ev.clientY - lastPtr.y) * 0.007));
       lastPtr = { x: ev.clientX, y: ev.clientY };
       activeRedraw?.();
     };
@@ -763,7 +709,6 @@ export function FleetWebGPUStage(props: FleetWebGPUStageProps) {
       glCanvas.removeEventListener("pointermove", onMove);
       glCanvas.removeEventListener("pointerup", onUp);
       activeDestroy?.();
-      props.onCanvasReady?.(null, null, null);
     };
   });
 

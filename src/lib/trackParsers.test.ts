@@ -1,9 +1,5 @@
 import { describe, expect, it } from "vitest";
-import {
-  clipAndSanitizeTrack,
-  parseFitTrack,
-  parseGpxTrack,
-} from "./trackParsers";
+import { clipAndSanitizeTrack, parseFitTrack, parseGpxTrack } from "./trackParsers";
 
 function buildSyntheticFitBuffer(): ArrayBuffer {
   // 14-byte header + 1 definition (local 0, global 20, fields: ts(253), lat(0), lon(1), hr(3), acc(31)) + 1 data record
@@ -14,9 +10,7 @@ function buildSyntheticFitBuffer(): ArrayBuffer {
   v.setUint8(1, 0x20);
   v.setUint16(2, 2100, true);
   v.setUint32(4, bodyBytes, true);
-  [".", "F", "I", "T"].forEach((ch, idx) =>
-    v.setUint8(8 + idx, ch.charCodeAt(0)),
-  );
+  [".", "F", "I", "T"].forEach((ch, idx) => v.setUint8(8 + idx, ch.charCodeAt(0)));
   v.setUint16(12, 0, true);
 
   let p = 14;
@@ -51,6 +45,29 @@ function buildSyntheticFitBuffer(): ArrayBuffer {
   v.setUint8(p++, 162); // HR = 162 bpm (must be ignored)
   v.setUint8(p++, 4); // accuracy = 4m
   return buf;
+}
+
+function buildCompressedTimestampFitBuffer(reference: "record" | "event" | "none"): ArrayBuffer {
+  // Local 0 includes full timestamp (253); local 3 omits field 253 and uses compressed header offset.
+  const position = [0, 4, 0x85, 1, 4, 0x85];
+  const timestamp = [253, 4, 0x86];
+  const body = [0x40, 0, 0, 20, 0, 3, ...timestamp, ...position];
+  body.push(0x43, 0, 0, 20, 0, 2, ...position);
+  const coordinates = [0, 0, 0, 32, 0, 0, 0, 16]; // lat = 45°, lon = 22.5°
+  if (reference === "record") body.push(0x00, 30, 0, 0, 64, ...coordinates);
+  if (reference === "event") {
+    body.push(0x41, 0, 0, 21, 0, 1, ...timestamp);
+    body.push(0x01, 30, 0, 0, 64);
+  }
+  body.push(0xff, ...coordinates); // local 3, offset 31 (+1s)
+  body.push(0xe1, ...coordinates); // local 3, offset 1 after 32s rollover (+3s)
+  body.push(0xff, ...coordinates); // local 3, offset 31 after another rollover (+33s)
+  body.push(0x00, 65, 0, 0, 64, ...coordinates); // normal full-timestamp record (+35s)
+
+  const bytes = new Uint8Array(14 + body.length);
+  bytes.set([14, 0x20, 0, 0, body.length, 0, 0, 0, 0x2e, 0x46, 0x49, 0x54]);
+  bytes.set(body, 14);
+  return bytes.buffer;
 }
 
 describe("GPX/FIT parsing and privacy clipping", () => {
@@ -117,5 +134,27 @@ describe("GPX/FIT parsing and privacy clipping", () => {
     });
     expect(outside.points).toHaveLength(0);
     expect(outside.clippedCount).toBe(1);
+  });
+
+  it("decodes compressed FIT timestamps across 32s rollovers and keeps subsequent records (#5)", () => {
+    const pts = parseFitTrack(buildCompressedTimestampFitBuffer("record"), "IRL 1720");
+    expect(pts).toHaveLength(5);
+    expect(pts.map((pt) => pt.timestampMs - pts[0]!.timestampMs)).toEqual([
+      0, 1000, 3000, 33000, 35000,
+    ]);
+    expect(pts[1]!.lat).toBe(45);
+    expect(pts[2]!.lon).toBe(22.5);
+  });
+
+  it("uses a FIT event timestamp to anchor compressed records without emitting the event (#5)", () => {
+    const pts = parseFitTrack(buildCompressedTimestampFitBuffer("event"), "IRL 1720");
+    expect(pts).toHaveLength(4);
+    expect(pts[0]!.timestampMs).toBe(Date.UTC(1989, 11, 31) + 0x4000001f * 1000);
+  });
+
+  it("skips unanchored compressed FIT records without truncating subsequent normal records (#5)", () => {
+    const pts = parseFitTrack(buildCompressedTimestampFitBuffer("none"), "IRL 1720");
+    expect(pts).toHaveLength(1);
+    expect(pts[0]!.timestampMs).toBe(Date.UTC(1989, 11, 31) + 0x40000041 * 1000);
   });
 });

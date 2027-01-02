@@ -42,10 +42,9 @@ describe("Bundled Geist Sans and Paper Mono typography assets", () => {
   it("registers Geist 100-900 and Paper Mono 400/500/600/700 in global.css and removes Instrument Sans", () => {
     const css = readText("src/styles/global.css");
     const indexHtml = readText("index.html");
-    const recapSrc = readText("src/lib/recapExport.ts");
     const stageSrc = readText("src/components/FleetWebGPUStage.tsx");
 
-    for (const text of [css, indexHtml, recapSrc, stageSrc]) {
+    for (const text of [css, indexHtml, stageSrc]) {
       expect(text).not.toMatch(/instrument[\s-]*sans/i);
     }
 

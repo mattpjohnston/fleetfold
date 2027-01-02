@@ -56,10 +56,7 @@ function parseTagContent(block: string, tag: string): string | null {
 /**
  * Parses GPX XML `<trkpt>` entries without retaining biometric extensions (`hr`, `cad`, `power`).
  */
-export function parseGpxTrack(
-  xmlText: string,
-  boatId: string,
-): RawTrackPoint[] {
+export function parseGpxTrack(xmlText: string, boatId: string): RawTrackPoint[] {
   const out: RawTrackPoint[] = [];
   const trkptRe = /<trkpt\b([^>]*)>([\s\S]*?)<\/trkpt>/gi;
   let match: RegExpExecArray | null;
@@ -102,9 +99,7 @@ export function parseGpxTrack(
       lat,
       lon,
       sogMps: Number.isFinite(speedVal) && speedVal >= 0 ? speedVal : null,
-      cogDeg: Number.isFinite(courseVal)
-        ? ((courseVal % 360) + 360) % 360
-        : null,
+      cogDeg: Number.isFinite(courseVal) ? ((courseVal % 360) + 360) % 360 : null,
       reportedAccuracyM: Number.isFinite(accVal) && accVal >= 0 ? accVal : null,
       hdop: Number.isFinite(hdopVal) && hdopVal > 0 ? hdopVal : null,
     });
@@ -155,14 +150,12 @@ function readFitScalar(
 }
 
 /**
- * Clean-room Garmin/Apple Watch FIT binary parser reading only global message 20 (`record`).
+ * Clean-room Garmin/Apple Watch FIT binary parser. Only global message 20 (`record`) emits points.
+ * A full timestamp (field 253) on any message anchors subsequent compressed-timestamp records.
  * Extracts timestamp (253), lat (0), lon (1), speed (6/73), and gps_accuracy (31).
  * Explicitly skips heart rate (3), cadence (4), power (7), calories, and all other biometric fields.
  */
-export function parseFitTrack(
-  buffer: ArrayBuffer,
-  boatId: string,
-): RawTrackPoint[] {
+export function parseFitTrack(buffer: ArrayBuffer, boatId: string): RawTrackPoint[] {
   const view = new DataView(buffer);
   if (view.byteLength < 14) {
     throw new Error("FIT file too short (< 14 bytes).");
@@ -184,18 +177,16 @@ export function parseFitTrack(
   let pos = headerSize;
 
   const defs = new Map<number, FitMsgDef>();
+  let lastTimestampSec: number | null = null;
   const out: RawTrackPoint[] = [];
 
   while (pos < dataEnd) {
     const recordHeader = view.getUint8(pos);
     pos += 1;
-    // Skip compressed timestamp header edge case gracefully if unsupported
-    if ((recordHeader & 0x80) !== 0) {
-      break;
-    }
-    const isDefinition = (recordHeader & 0x40) !== 0;
-    const hasDevData = (recordHeader & 0x20) !== 0;
-    const localMsgType = recordHeader & 0x0f;
+    const compressed = (recordHeader & 0x80) !== 0;
+    const isDefinition = !compressed && (recordHeader & 0x40) !== 0;
+    const hasDevData = isDefinition && (recordHeader & 0x20) !== 0;
+    const localMsgType = compressed ? (recordHeader >> 5) & 0x03 : recordHeader & 0x0f;
 
     if (isDefinition) {
       if (pos + 5 > dataEnd) break;
@@ -229,6 +220,11 @@ export function parseFitTrack(
       const def = defs.get(localMsgType);
       if (!def) break;
       let tsSec: number | null = null;
+      if (compressed && lastTimestampSec !== null) {
+        // FIT compressed header encodes the low 5 bits of the timestamp (rolls over every 32 s).
+        const offset = recordHeader & 0x1f;
+        tsSec = lastTimestampSec + ((offset - (lastTimestampSec & 0x1f)) & 0x1f);
+      }
       let latRaw: number | null = null;
       let lonRaw: number | null = null;
       let speedMmps: number | null = null;
@@ -240,68 +236,30 @@ export function parseFitTrack(
           pos = dataEnd;
           break;
         }
-        if (def.globalMsgNum === 20) {
-          // Only read allowlisted positional/timing/accuracy fields; skip HR(3), cadence(4), power(7), etc.
-          if (fd.fieldNum === 253) {
-            tsSec = readFitScalar(
-              view,
-              pos,
-              fd.size,
-              fd.baseType,
-              def.littleEndian,
-            );
-          } else if (fd.fieldNum === 0) {
-            latRaw = readFitScalar(
-              view,
-              pos,
-              fd.size,
-              fd.baseType,
-              def.littleEndian,
-            );
+        // A full timestamp (field 253) on any message can anchor later compressed-timestamp records.
+        if (fd.fieldNum === 253 && fd.size === 4) {
+          const parsedTs = readFitScalar(view, pos, fd.size, fd.baseType, def.littleEndian);
+          if (parsedTs !== null) tsSec = parsedTs;
+        } else if (def.globalMsgNum === 20) {
+          // Only read allowlisted positional/accuracy fields; skip HR(3), cadence(4), power(7), etc.
+          if (fd.fieldNum === 0) {
+            latRaw = readFitScalar(view, pos, fd.size, fd.baseType, def.littleEndian);
           } else if (fd.fieldNum === 1) {
-            lonRaw = readFitScalar(
-              view,
-              pos,
-              fd.size,
-              fd.baseType,
-              def.littleEndian,
-            );
+            lonRaw = readFitScalar(view, pos, fd.size, fd.baseType, def.littleEndian);
           } else if (fd.fieldNum === 6) {
-            speedMmps = readFitScalar(
-              view,
-              pos,
-              fd.size,
-              fd.baseType,
-              def.littleEndian,
-            );
+            speedMmps = readFitScalar(view, pos, fd.size, fd.baseType, def.littleEndian);
           } else if (fd.fieldNum === 73) {
-            enhSpeedMmps = readFitScalar(
-              view,
-              pos,
-              fd.size,
-              fd.baseType,
-              def.littleEndian,
-            );
+            enhSpeedMmps = readFitScalar(view, pos, fd.size, fd.baseType, def.littleEndian);
           } else if (fd.fieldNum === 31) {
-            gpsAccuracyM = readFitScalar(
-              view,
-              pos,
-              fd.size,
-              fd.baseType,
-              def.littleEndian,
-            );
+            gpsAccuracyM = readFitScalar(view, pos, fd.size, fd.baseType, def.littleEndian);
           }
         }
         pos += fd.size;
       }
       pos += def.devBytes;
+      if (tsSec !== null) lastTimestampSec = tsSec;
 
-      if (
-        def.globalMsgNum === 20 &&
-        tsSec !== null &&
-        latRaw !== null &&
-        lonRaw !== null
-      ) {
+      if (def.globalMsgNum === 20 && tsSec !== null && latRaw !== null && lonRaw !== null) {
         const lat = latRaw * SEMICIRCLE_TO_DEG;
         const lon = lonRaw * SEMICIRCLE_TO_DEG;
         if (Math.abs(lat) <= 90 && Math.abs(lon) <= 180) {
@@ -350,11 +308,7 @@ export function clipAndSanitizeTrack(
       continue;
     }
     const inferredErr =
-      pt.reportedAccuracyM !== null
-        ? pt.reportedAccuracyM
-        : pt.hdop !== null
-          ? pt.hdop * 2.5
-          : 4.0;
+      pt.reportedAccuracyM !== null ? pt.reportedAccuracyM : pt.hdop !== null ? pt.hdop * 2.5 : 4.0;
     kept.push({
       timestampMs: pt.timestampMs,
       lat: pt.lat,

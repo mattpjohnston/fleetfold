@@ -1,17 +1,14 @@
 import * as stylex from "@stylexjs/stylex";
 import { createEffect, createMemo, createSignal, For, Show } from "solid-js";
 import { FleetWebGPUStage } from "./components/FleetWebGPUStage";
-import {
-  CARRICKFERGUS_COURSE,
-  generateSyntheticFleet,
-} from "./data/carrickfergusDemo";
-import { exportVerticalRecap } from "./lib/recapExport";
+import { CARRICKFERGUS_COURSE, generateSyntheticFleet } from "./data/carrickfergusDemo";
 import {
   computeCourseWaterGeofence,
   evaluateFleetRace,
   evaluateMarkRoomIncident,
   type HandicapEntry,
   inferUploadClipWindow,
+  parseGunUtcOverride,
   parseHandicapCsv,
 } from "./lib/sailingEngine";
 import {
@@ -109,6 +106,14 @@ const s = stylex.create({
     borderColor: tokens.accentStbd,
     color: tokens.accentStbd,
   },
+  inlineError: {
+    fontFamily: "var(--font-mono)",
+    fontSize: "12px",
+    color: tokens.accentPort,
+  },
+  inputError: {
+    borderColor: tokens.accentPort,
+  },
   grid: {
     display: "grid",
     gridTemplateColumns: "minmax(0, 1.55fr) minmax(0, 1fr)",
@@ -186,9 +191,8 @@ export function App() {
   const [isLight, setIsLight] = createSignal(false);
   const [fleetSize, setFleetSize] = createSignal<24 | 60>(24);
   const [tracks, setTracks] = createSignal<SanitizedTrack[]>(initial24.tracks);
-  const [handicaps, setHandicaps] = createSignal<HandicapEntry[]>(
-    initial24.handicaps,
-  );
+  const [handicaps, setHandicaps] = createSignal<HandicapEntry[]>(initial24.handicaps);
+  const [handicapsAreSynthetic, setHandicapsAreSynthetic] = createSignal(true);
   const [isSynthetic, setIsSynthetic] = createSignal(true);
   const [sampleIndex, setSampleIndex] = createSignal(408);
   const [markSeqIdx, setMarkSeqIdx] = createSignal(0);
@@ -196,44 +200,32 @@ export function App() {
   const [showGpsRings, setShowGpsRings] = createSignal(true);
   const [insideBoatId, setInsideBoatId] = createSignal("GBR 4512");
   const [outsideBoatId, setOutsideBoatId] = createSignal("IRL 1720");
+  const [protestMarkId, setProtestMarkId] = createSignal("W");
   const [clockSkewMs, setClockSkewMs] = createSignal(0);
-  const [incidentTsMs, setIncidentTsMs] = createSignal(
-    initial24.incidentTimestampMs,
-  );
+  const [incidentTsMs, setIncidentTsMs] = createSignal(initial24.incidentTimestampMs);
   const [statusNote, setStatusNote] = createSignal<string | null>(null);
   const [playing, setPlaying] = createSignal(false);
-  const [recapDurationS, setRecapDurationS] = createSignal<45 | 10>(45);
-  const [exportingRecap, setExportingRecap] = createSignal(false);
   const [gunOverrideText, setGunOverrideText] = createSignal("");
-
-  let glCanvas: HTMLCanvasElement | null = null;
-  let hudCanvas: HTMLCanvasElement | null = null;
-  let renderFrameNow: (() => void) | null = null;
 
   const WATER_GEOFENCE = computeCourseWaterGeofence(CARRICKFERGUS_COURSE);
 
-  const parseGunOverrideMs = (baseDateMs: number): number | undefined => {
-    const raw = gunOverrideText().trim();
-    if (!raw) return undefined;
-    const m = /^(\d{2}):(\d{2})(?::(\d{2}))?$/.exec(raw);
-    if (!m) return undefined;
-    const d = new Date(baseDateMs);
-    const ms = Date.UTC(
-      d.getUTCFullYear(),
-      d.getUTCMonth(),
-      d.getUTCDate(),
-      Number.parseInt(m[1]!, 10),
-      Number.parseInt(m[2]!, 10),
-      m[3] ? Number.parseInt(m[3], 10) : 0,
-    );
-    return Number.isFinite(ms) ? ms : undefined;
-  };
+  const gunBaseDateMs = createMemo(
+    () => tracks()[0]?.points[0]?.timestampMs ?? Date.UTC(2026, 6, 8, 18, 0, 0),
+  );
+
+  const gunOverrideResult = createMemo(() =>
+    parseGunUtcOverride(gunOverrideText(), gunBaseDateMs()),
+  );
+
+  const gunOverrideError = createMemo(() => {
+    const res = gunOverrideResult();
+    return res.kind === "invalid" ? res.error : null;
+  });
 
   const analysis = createMemo(() => {
     const curTracks = tracks();
-    const firstTs =
-      curTracks[0]?.points[0]?.timestampMs ?? Date.UTC(2026, 6, 8, 18, 0, 0);
-    const gunMs = isSynthetic() ? undefined : parseGunOverrideMs(firstTs);
+    const gunRes = gunOverrideResult();
+    const gunMs = !isSynthetic() && gunRes.kind === "valid" ? gunRes.ms : undefined;
     return evaluateFleetRace(
       curTracks,
       CARRICKFERGUS_COURSE,
@@ -241,9 +233,7 @@ export function App() {
       gunMs !== undefined ? { raceStartMs: gunMs } : undefined,
     );
   });
-  const boatIds = createMemo(() =>
-    Object.keys(analysis().boatSamplesById).sort(),
-  );
+  const boatIds = createMemo(() => Object.keys(analysis().boatSamplesById).sort());
   const activeWind = createMemo(() => {
     const ws = analysis().windShifts;
     const winIdx = Math.min(ws.length - 1, Math.floor(sampleIndex() / 60));
@@ -252,18 +242,13 @@ export function App() {
   const verdict = createMemo(() => {
     const a = analysis();
     if (!a.sampleTimesMs.length) return null;
-    const clampedIdx = Math.max(
-      0,
-      Math.min(a.sampleTimesMs.length - 1, sampleIndex()),
-    );
+    const clampedIdx = Math.max(0, Math.min(a.sampleTimesMs.length - 1, sampleIndex()));
     const activeTsMs = a.sampleTimesMs[clampedIdx] ?? incidentTsMs();
-    const meta = a.boatMetaById[insideBoatId()];
     return evaluateMarkRoomIncident(a, CARRICKFERGUS_COURSE, {
       insideBoatId: insideBoatId(),
       outsideBoatId: outsideBoatId(),
-      markId: "W",
+      markId: protestMarkId(),
       timestampMs: activeTsMs,
-      hullLengthM: meta?.hullLengthM ?? 6.0,
       clockSkewMs: clockSkewMs(),
     });
   });
@@ -273,10 +258,12 @@ export function App() {
     setFleetSize(count);
     setTracks(fix.tracks);
     setHandicaps(fix.handicaps);
+    setHandicapsAreSynthetic(true);
     setIsSynthetic(true);
     setIncidentTsMs(fix.incidentTimestampMs);
     setInsideBoatId("GBR 4512");
     setOutsideBoatId("IRL 1720");
+    setProtestMarkId("W");
     setSampleIndex(408);
     setStatusNote(`Loaded ${count}-boat Carrickfergus synthetic fleet.`);
   };
@@ -316,7 +303,8 @@ export function App() {
     if (parsed.length > 0 && parsed[0]!.raw.length > 0) {
       sampleBaseMs = parsed[0]!.raw[0]!.timestampMs;
     }
-    const explicitGunMs = parseGunOverrideMs(sampleBaseMs);
+    const gunRes = parseGunUtcOverride(gunOverrideText(), sampleBaseMs);
+    const explicitGunMs = gunRes.kind === "valid" ? gunRes.ms : undefined;
     const clipWin = inferUploadClipWindow(
       parsed.map((item) => item.raw),
       CARRICKFERGUS_COURSE,
@@ -331,11 +319,7 @@ export function App() {
         finishMs: clipWin.finishMs,
       };
       for (const item of parsed) {
-        const clipped = clipAndSanitizeTrack(
-          item.raw,
-          windowBounds,
-          item.boatId,
-        );
+        const clipped = clipAndSanitizeTrack(item.raw, windowBounds, item.boatId);
         if (clipped.points.length === 0) {
           skipped.push(`${item.fileName} (outside water box or race window)`);
           continue;
@@ -354,6 +338,10 @@ export function App() {
       for (const t of loaded) {
         const ts = t.points[0]!.timestampMs;
         if (ts < firstStart) firstStart = ts;
+      }
+      if (handicapsAreSynthetic()) {
+        setHandicaps([]);
+        setHandicapsAreSynthetic(false);
       }
       setTracks(loaded);
       setIsSynthetic(false);
@@ -388,60 +376,29 @@ export function App() {
       return;
     }
     setHandicaps(parsed);
-    setStatusNote(
-      `Loaded ${parsed.length} club handicap entries from ${file.name}.`,
-    );
-  };
-
-  const handleExportRecap = async () => {
-    if (exportingRecap()) return;
-    if (!glCanvas) {
-      setStatusNote("3D stage canvas is not ready yet.");
-      return;
-    }
-    const durationS = recapDurationS();
-    setPlaying(false);
-    setExportingRecap(true);
-    setStatusNote(`Recording ${durationS}s 9:16 highlight clip...`);
-    try {
-      const res = await exportVerticalRecap({
-        sourceCanvas: glCanvas,
-        hudCanvas,
-        analysis: analysis(),
-        courseName: isSynthetic()
-          ? CARRICKFERGUS_COURSE.name
-          : "Uploaded Fleet · Belfast Lough Marks",
-        activeScheme: activeScheme(),
-        isSynthetic: isSynthetic(),
-        onSeekSample: setSampleIndex,
-        onRenderFrame: renderFrameNow,
-        durationMs: durationS * 1000,
-      });
-      const url = URL.createObjectURL(res.blob);
-      const a = document.createElement("a");
-      a.href = url;
-      a.download = `fleetfold-recap.${res.extension}`;
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-      URL.revokeObjectURL(url);
-      setStatusNote(
-        `Exported ${res.durationS}s vertical recap (${res.mimeType}).`,
-      );
-    } catch (err) {
-      setStatusNote(err instanceof Error ? err.message : String(err));
-    } finally {
-      setExportingRecap(false);
-    }
+    setHandicapsAreSynthetic(false);
+    setStatusNote(`Loaded ${parsed.length} club handicap entries from ${file.name}.`);
   };
 
   createEffect(
-    () => (mode() === "bartv" || playing()) && !exportingRecap(),
+    () => mode() === "bartv" || playing(),
     (active) => {
       if (!active) return;
       const id = setInterval(() => {
-        const maxIdx = Math.max(1, analysis().sampleTimesMs.length - 1);
-        setSampleIndex((prev) => (prev + 3) % maxIdx);
+        const maxIdx = Math.max(0, analysis().sampleTimesMs.length - 1);
+        if (maxIdx === 0) {
+          if (mode() !== "bartv") setPlaying(false);
+          return;
+        }
+        if (mode() === "bartv") {
+          setSampleIndex((prev) => (prev >= maxIdx ? 0 : Math.min(maxIdx, prev + 3)));
+        } else {
+          setSampleIndex((prev) => {
+            const next = Math.min(maxIdx, prev + 3);
+            if (next >= maxIdx) setPlaying(false);
+            return next;
+          });
+        }
       }, 200);
       return () => clearInterval(id);
     },
@@ -456,9 +413,7 @@ export function App() {
   const activeStandings = () => {
     const bySeq = analysis().standingsBySchemeBySeq[activeScheme()];
     const seq = bySeq[markSeqIdx()];
-    return seq && seq.length > 0
-      ? seq
-      : analysis().finishStandingsByScheme[activeScheme()];
+    return seq && seq.length > 0 ? seq : analysis().finishStandingsByScheme[activeScheme()];
   };
 
   return (
@@ -466,9 +421,7 @@ export function App() {
       <div {...stylex.attrs(s.shell)}>
         <header {...stylex.attrs(s.header)}>
           <div>
-            <h1 {...stylex.attrs(s.title)}>
-              FleetFold · 3D Sailing Fleet Replay
-            </h1>
+            <h1 {...stylex.attrs(s.title)}>FleetFold · 3D Sailing Fleet Replay</h1>
             <div {...stylex.attrs(s.meta)}>
               {isSynthetic()
                 ? `${CARRICKFERGUS_COURSE.name} · ${CARRICKFERGUS_COURSE.chartAttribution}`
@@ -491,7 +444,6 @@ export function App() {
             <button
               id="mode-replay"
               type="button"
-              disabled={exportingRecap()}
               aria-pressed={mode() === "replay" ? "true" : "false"}
               {...stylex.attrs(s.btn, mode() === "replay" && s.btnActive)}
               onClick={() => setMode("replay")}
@@ -501,7 +453,6 @@ export function App() {
             <button
               id="mode-bartv"
               type="button"
-              disabled={exportingRecap()}
               aria-pressed={mode() === "bartv" ? "true" : "false"}
               {...stylex.attrs(s.btn, mode() === "bartv" && s.btnActive)}
               onClick={() => setMode("bartv")}
@@ -511,31 +462,20 @@ export function App() {
             <button
               id="mode-protest"
               type="button"
-              disabled={exportingRecap()}
               aria-pressed={mode() === "protest" ? "true" : "false"}
               {...stylex.attrs(s.btn, mode() === "protest" && s.btnActive)}
               onClick={() => {
                 setMode("protest");
                 if (isSynthetic()) {
-                  const maxIdx = Math.max(
-                    0,
-                    analysis().sampleTimesMs.length - 1,
-                  );
-                  const idx = Math.round(
-                    (incidentTsMs() - analysis().startMs) / 1000,
-                  );
+                  const maxIdx = Math.max(0, analysis().sampleTimesMs.length - 1);
+                  const idx = Math.round((incidentTsMs() - analysis().startMs) / 1000);
                   setSampleIndex(Math.max(0, Math.min(maxIdx, idx)));
                 }
               }}
             >
               Protest Room
             </button>
-            <button
-              id="theme-toggle"
-              type="button"
-              {...stylex.attrs(s.btn)}
-              onClick={toggleTheme}
-            >
+            <button id="theme-toggle" type="button" {...stylex.attrs(s.btn)} onClick={toggleTheme}>
               {isLight() ? "Dark" : "Light"}
             </button>
           </div>
@@ -546,14 +486,8 @@ export function App() {
             <button
               id="fleet-24-btn"
               type="button"
-              disabled={exportingRecap()}
-              aria-pressed={
-                fleetSize() === 24 && isSynthetic() ? "true" : "false"
-              }
-              {...stylex.attrs(
-                s.btn,
-                fleetSize() === 24 && isSynthetic() && s.btnActive,
-              )}
+              aria-pressed={fleetSize() === 24 && isSynthetic() ? "true" : "false"}
+              {...stylex.attrs(s.btn, fleetSize() === 24 && isSynthetic() && s.btnActive)}
               onClick={() => loadSynthetic(24)}
             >
               24-Boat Demo
@@ -561,14 +495,8 @@ export function App() {
             <button
               id="fleet-60-btn"
               type="button"
-              disabled={exportingRecap()}
-              aria-pressed={
-                fleetSize() === 60 && isSynthetic() ? "true" : "false"
-              }
-              {...stylex.attrs(
-                s.btn,
-                fleetSize() === 60 && isSynthetic() && s.btnActive,
-              )}
+              aria-pressed={fleetSize() === 60 && isSynthetic() ? "true" : "false"}
+              {...stylex.attrs(s.btn, fleetSize() === 60 && isSynthetic() && s.btnActive)}
               onClick={() => loadSynthetic(60)}
             >
               60-Boat Stress Demo
@@ -576,9 +504,14 @@ export function App() {
             <button
               id="play-toggle"
               type="button"
-              disabled={exportingRecap()}
               {...stylex.attrs(s.btn)}
-              onClick={() => setPlaying((p) => !p)}
+              onClick={() => {
+                if (!playing()) {
+                  const maxIdx = Math.max(0, analysis().sampleTimesMs.length - 1);
+                  if (sampleIndex() >= maxIdx) setSampleIndex(0);
+                }
+                setPlaying((p) => !p);
+              }}
             >
               {playing() ? "Pause" : "Play 15x"}
             </button>
@@ -589,7 +522,6 @@ export function App() {
                 type="file"
                 multiple
                 accept=".gpx,.fit"
-                disabled={exportingRecap()}
                 {...stylex.attrs(s.fileInput)}
                 onChange={(ev) => void handleTrackFiles(ev)}
               />
@@ -599,8 +531,7 @@ export function App() {
               <input
                 id="handicap-upload"
                 type="file"
-                accept=".csv,.blw,text/csv"
-                disabled={exportingRecap()}
+                accept=".csv,text/csv"
                 {...stylex.attrs(s.fileInput)}
                 onChange={(ev) => void handleHandicapFile(ev)}
               />
@@ -612,37 +543,21 @@ export function App() {
                 type="text"
                 placeholder="HH:MM:SS"
                 aria-label="Optional race gun UTC time"
-                disabled={exportingRecap()}
+                aria-invalid={gunOverrideError() ? "true" : "false"}
+                aria-describedby={gunOverrideError() ? "race-gun-error" : undefined}
                 value={gunOverrideText()}
-                {...stylex.attrs(s.btn)}
+                {...stylex.attrs(s.btn, Boolean(gunOverrideError()) && s.inputError)}
                 onInput={(ev) => setGunOverrideText(ev.currentTarget.value)}
               />
             </label>
-            <select
-              id="recap-duration"
-              aria-label="Recap clip duration"
-              {...stylex.attrs(s.btn)}
-              value={String(recapDurationS())}
-              disabled={exportingRecap()}
-              onChange={(ev) =>
-                setRecapDurationS(ev.currentTarget.value === "10" ? 10 : 45)
-              }
-            >
-              <option value="45">45s WhatsApp</option>
-              <option value="10">10s Quick</option>
-            </select>
-            <button
-              id="export-recap-btn"
-              type="button"
-              disabled={exportingRecap()}
-              {...stylex.attrs(s.btn)}
-              onClick={() => void handleExportRecap()}
-            >
-              {exportingRecap()
-                ? "Recording..."
-                : `Export ${recapDurationS()}s 9:16 Recap`}
-            </button>
           </div>
+          <Show when={gunOverrideError()}>
+            {(err) => (
+              <div id="race-gun-error" role="alert" {...stylex.attrs(s.inlineError)}>
+                {err()}
+              </div>
+            )}
+          </Show>
         </Show>
 
         <Show when={statusNote()}>
@@ -660,6 +575,23 @@ export function App() {
                 POST-RACE ADVISORY ONLY · NOT OFFICIAL RACE COMMITTEE EVIDENCE
               </span>
               <label {...stylex.attrs(s.row)}>
+                <span {...stylex.attrs(s.meta)}>Mark</span>
+                <select
+                  id="protest-mark"
+                  {...stylex.attrs(s.btn)}
+                  value={protestMarkId()}
+                  onChange={(ev) => setProtestMarkId(ev.currentTarget.value)}
+                >
+                  <For each={CARRICKFERGUS_COURSE.marks}>
+                    {(mk) => (
+                      <option value={mk.id}>
+                        {mk.id} · {mk.label}
+                      </option>
+                    )}
+                  </For>
+                </select>
+              </label>
+              <label {...stylex.attrs(s.row)}>
                 <span {...stylex.attrs(s.meta)}>Inside Boat</span>
                 <select
                   id="protest-inside"
@@ -667,9 +599,7 @@ export function App() {
                   value={insideBoatId()}
                   onChange={(ev) => setInsideBoatId(ev.currentTarget.value)}
                 >
-                  <For each={boatIds()}>
-                    {(id) => <option value={id}>{id}</option>}
-                  </For>
+                  <For each={boatIds()}>{(id) => <option value={id}>{id}</option>}</For>
                 </select>
               </label>
               <label {...stylex.attrs(s.row)}>
@@ -680,9 +610,7 @@ export function App() {
                   value={outsideBoatId()}
                   onChange={(ev) => setOutsideBoatId(ev.currentTarget.value)}
                 >
-                  <For each={boatIds()}>
-                    {(id) => <option value={id}>{id}</option>}
-                  </For>
+                  <For each={boatIds()}>{(id) => <option value={id}>{id}</option>}</For>
                 </select>
               </label>
               <label {...stylex.attrs(s.row)}>
@@ -692,9 +620,7 @@ export function App() {
                   checked={showGpsRings()}
                   onChange={(ev) => setShowGpsRings(ev.currentTarget.checked)}
                 />
-                <span {...stylex.attrs(s.meta)}>
-                  3.5–5.0m GPS uncertainty rings
-                </span>
+                <span {...stylex.attrs(s.meta)}>3.5–5.0m GPS uncertainty rings</span>
               </label>
             </div>
             <label {...stylex.attrs(s.meta)}>
@@ -706,9 +632,7 @@ export function App() {
                 max={1500}
                 step={100}
                 value={clockSkewMs()}
-                onInput={(ev) =>
-                  setClockSkewMs(Number.parseInt(ev.currentTarget.value, 10))
-                }
+                onInput={(ev) => setClockSkewMs(Number.parseInt(ev.currentTarget.value, 10))}
               />
             </label>
             <Show when={verdict()}>
@@ -735,9 +659,22 @@ export function App() {
                             : "CLEAR ASTERN"}
                   </span>
                   <span {...stylex.attrs(s.meta)}>
-                    Zone {v().zoneRadiusM.toFixed(1)}m · Separation{" "}
-                    {v().separationM.toFixed(1)}m · Combined GPS error ±
+                    Mark {v().markId} · Zone {v().zoneRadiusM.toFixed(1)}m
+                    {v().nearerBoatId ? ` (3× ${v().nearerBoatId})` : ""} ·{" "}
+                    {v().firstToZoneBoatId
+                      ? `First to zone: ${v().firstToZoneBoatId}`
+                      : v().firstToZoneStatus === "outside_zone"
+                        ? "First to zone: outside zone"
+                        : v().firstToZoneStatus === "not_observed"
+                          ? "First to zone: not observed (entered before track start)"
+                          : "First to zone: within GPS error"}
+                    {v().rule18Basis !== "none" ? ` · RRS ${v().rule18Basis}` : ""}
+                    {v().markRoomEntitledBoatId
+                      ? ` · Mark-room: ${v().markRoomEntitledBoatId}`
+                      : ""}{" "}
+                    · Separation {v().separationM.toFixed(1)}m · Combined GPS error ±
                     {v().combinedErrorM.toFixed(1)}m
+                    {v().advisoryNote ? ` · ${v().advisoryNote}` : ""}
                   </span>
                 </div>
               )}
@@ -755,28 +692,15 @@ export function App() {
               isLightTheme={isLight()}
               showGpsRings={showGpsRings()}
               verdict={verdict()}
-              onCanvasReady={(gl, hud, rfn) => {
-                glCanvas = gl;
-                hudCanvas = hud;
-                renderFrameNow = rfn ?? null;
-              }}
             />
             <label {...stylex.attrs(s.meta)}>
               Race clock:{" "}
               {(() => {
                 const curTs =
                   analysis().sampleTimesMs[
-                    Math.max(
-                      0,
-                      Math.min(
-                        analysis().sampleTimesMs.length - 1,
-                        sampleIndex(),
-                      ),
-                    )
+                    Math.max(0, Math.min(analysis().sampleTimesMs.length - 1, sampleIndex()))
                   ] ?? analysis().raceStartMs;
-                const relS = Math.round(
-                  (curTs - analysis().raceStartMs) / 1000,
-                );
+                const relS = Math.round((curTs - analysis().raceStartMs) / 1000);
                 const sign = relS < 0 ? "-" : "";
                 const absS = Math.abs(relS);
                 return `${sign}${Math.floor(absS / 60)}m${String(absS % 60).padStart(2, "0")}s`;
@@ -795,20 +719,18 @@ export function App() {
                 id="race-scrubber"
                 type="range"
                 min={0}
-                max={Math.max(1, analysis().sampleTimesMs.length - 1)}
+                max={Math.max(0, analysis().sampleTimesMs.length - 1)}
                 step={1}
                 value={sampleIndex()}
-                onInput={(ev) =>
-                  setSampleIndex(Number.parseInt(ev.currentTarget.value, 10))
-                }
+                onInput={(ev) => setSampleIndex(Number.parseInt(ev.currentTarget.value, 10))}
               />
             </label>
           </div>
 
           <aside {...stylex.attrs(s.panel)}>
             <h2 {...stylex.attrs(s.panelTitle)}>
-              Corrected Club Standings (
-              {activeScheme() === "py" ? "Dinghy PY" : "Cruiser BLYC TCC"})
+              Corrected Club Standings ({activeScheme() === "py" ? "Dinghy PY" : "Cruiser BLYC TCC"}
+              )
             </h2>
             <div {...stylex.attrs(s.row)}>
               <button
@@ -824,10 +746,7 @@ export function App() {
                 id="scheme-tcc"
                 type="button"
                 aria-pressed={activeScheme() === "tcc" ? "true" : "false"}
-                {...stylex.attrs(
-                  s.btn,
-                  activeScheme() === "tcc" && s.btnActive,
-                )}
+                {...stylex.attrs(s.btn, activeScheme() === "tcc" && s.btnActive)}
                 onClick={() => setActiveScheme("tcc")}
               >
                 Cruiser BLYC TCC
@@ -839,10 +758,7 @@ export function App() {
                   <button
                     type="button"
                     aria-pressed={markSeqIdx() === idx() ? "true" : "false"}
-                    {...stylex.attrs(
-                      s.btn,
-                      markSeqIdx() === idx() && s.btnActive,
-                    )}
+                    {...stylex.attrs(s.btn, markSeqIdx() === idx() && s.btnActive)}
                     onClick={() => setMarkSeqIdx(idx())}
                   >
                     {idx() === CARRICKFERGUS_COURSE.roundingSequence.length - 1
@@ -852,15 +768,8 @@ export function App() {
                 )}
               </For>
             </div>
-            <div
-              {...stylex.attrs(
-                s.tableWrap,
-                mode() === "bartv" && s.tableWrapTv,
-              )}
-            >
-              <table
-                {...stylex.attrs(s.table, mode() === "bartv" && s.tvStandings)}
-              >
+            <div {...stylex.attrs(s.tableWrap, mode() === "bartv" && s.tableWrapTv)}>
+              <table {...stylex.attrs(s.table, mode() === "bartv" && s.tvStandings)}>
                 <thead>
                   <tr>
                     <th {...stylex.attrs(s.th)}>Pos</th>
@@ -870,19 +779,13 @@ export function App() {
                   </tr>
                 </thead>
                 <tbody>
-                  <For
-                    each={activeStandings().slice(
-                      0,
-                      mode() === "bartv" ? 12 : 60,
-                    )}
-                  >
+                  <For each={activeStandings().slice(0, mode() === "bartv" ? 12 : 60)}>
                     {(row) => (
                       <tr>
                         <td {...stylex.attrs(s.td)}>P{row.position}</td>
                         <td {...stylex.attrs(s.td)}>{row.boatId}</td>
                         <td {...stylex.attrs(s.td)}>
-                          {row.fleetClass} ({row.scheme.toUpperCase()}{" "}
-                          {row.rating})
+                          {row.fleetClass} ({row.scheme.toUpperCase()} {row.rating})
                         </td>
                         <td {...stylex.attrs(s.td)}>
                           {row.correctedS.toFixed(1)}s (±
