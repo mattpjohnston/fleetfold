@@ -53,6 +53,31 @@ function buildSyntheticFitBuffer(): ArrayBuffer {
   return buf;
 }
 
+function fitWithCompressedRecords(
+  reference: "record" | "event" | "none",
+): ArrayBuffer {
+  // Local 0 includes a timestamp. Local 3 gets its timestamp from the header.
+  const position = [0, 4, 0x85, 1, 4, 0x85];
+  const timestamp = [253, 4, 0x86];
+  const body = [0x40, 0, 0, 20, 0, 3, ...timestamp, ...position];
+  body.push(0x43, 0, 0, 20, 0, 2, ...position);
+  const coordinates = [0, 0, 0, 32, 0, 0, 0, 16];
+  if (reference === "record") body.push(0, 30, 0, 0, 64, ...coordinates);
+  if (reference === "event") {
+    body.push(0x41, 0, 0, 21, 0, 1, ...timestamp);
+    body.push(1, 30, 0, 0, 64);
+  }
+  body.push(0xff, ...coordinates); // Offset 31
+  body.push(0xe1, ...coordinates); // Offset 1 after the rollover
+  body.push(0xff, ...coordinates); // Offset 31 again, now 32 seconds later
+  body.push(0, 65, 0, 0, 64, ...coordinates);
+
+  const bytes = new Uint8Array(14 + body.length);
+  bytes.set([14, 0x20, 0, 0, body.length, 0, 0, 0, 0x2e, 0x46, 0x49, 0x54]);
+  bytes.set(body, 14);
+  return bytes.buffer;
+}
+
 describe("GPX/FIT parsing and privacy clipping", () => {
   it("parses GPX points and ignores biometric extensions", () => {
     const gpx = `
@@ -117,5 +142,30 @@ describe("GPX/FIT parsing and privacy clipping", () => {
     });
     expect(outside.points).toHaveLength(0);
     expect(outside.clippedCount).toBe(1);
+  });
+
+  it("decodes compressed FIT timestamps across a rollover and keeps later records", () => {
+    const pts = parseFitTrack(fitWithCompressedRecords("record"), "IRL 1720");
+    expect(pts.map((pt) => pt.timestampMs - pts[0]!.timestampMs)).toEqual([
+      0, 1000, 3000, 33000, 35000,
+    ]);
+    expect(pts[1]!.lat).toBe(45);
+    expect(pts[2]!.lon).toBe(22.5);
+  });
+
+  it("uses a FIT event timestamp without returning the event as a point", () => {
+    const pts = parseFitTrack(fitWithCompressedRecords("event"), "IRL 1720");
+    expect(pts).toHaveLength(4);
+    expect(pts[0]!.timestampMs).toBe(
+      Date.UTC(1989, 11, 31) + 0x4000001f * 1000,
+    );
+  });
+
+  it("skips unanchored compressed FIT points and reads the next full timestamp", () => {
+    const pts = parseFitTrack(fitWithCompressedRecords("none"), "IRL 1720");
+    expect(pts).toHaveLength(1);
+    expect(pts[0]!.timestampMs).toBe(
+      Date.UTC(1989, 11, 31) + 0x40000041 * 1000,
+    );
   });
 });
